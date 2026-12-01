@@ -4,6 +4,7 @@
 #define PY_SSIZE_T_CLEAN
 
 #include "Python.h"
+#include "anota_syscall.h"
 
 #ifdef HAVE_SYS_FILE_H
 #include <sys/file.h>
@@ -89,6 +90,10 @@ fcntl_fcntl_impl(PyObject *module, int fd, int code, PyObject *arg)
         }
     }
 
+#ifndef MS_WINDOWS
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+    unsigned long long anota_src = _PyAnotaSyscall_FdLifetime(fd);
+#endif
     do {
         Py_BEGIN_ALLOW_THREADS
         ret = fcntl(fd, code, (int)int_arg);
@@ -97,6 +102,19 @@ fcntl_fcntl_impl(PyObject *module, int fd, int code, PyObject *arg)
     if (ret < 0) {
         return !async_err ? PyErr_SetFromErrno(PyExc_OSError) : NULL;
     }
+#ifndef MS_WINDOWS
+    int anota_dup = 0;
+#ifdef F_DUPFD
+    anota_dup |= code == F_DUPFD;
+#endif
+#ifdef F_DUPFD_CLOEXEC
+    anota_dup |= code == F_DUPFD_CLOEXEC;
+#endif
+    if (anota_dup && _PyAnotaSyscall_DupFd(fd, ret, anota_epoch, anota_src) < 0) {
+        close(ret);
+        return NULL;
+    }
+#endif
     return PyLong_FromLong((long)ret);
 }
 

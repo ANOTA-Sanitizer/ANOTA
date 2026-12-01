@@ -81,9 +81,15 @@ typedef struct _typeobject PyTypeObject;
 /* PyObject_HEAD defines the initial segment of every PyObject. */
 #define PyObject_HEAD                   PyObject ob_base;
 
+#ifdef ANOTA_LABEL_SIDE_TABLE
 #define PyObject_HEAD_INIT(type)        \
     { _PyObject_EXTRA_INIT              \
     1, type },
+#else
+#define PyObject_HEAD_INIT(type)        \
+    { _PyObject_EXTRA_INIT              \
+    1, type, 0 },
+#endif
 
 #define PyVarObject_HEAD_INIT(type, size)       \
     { PyObject_HEAD_INIT(type) size },
@@ -106,6 +112,9 @@ typedef struct _object {
     _PyObject_HEAD_EXTRA
     Py_ssize_t ob_refcnt;
     PyTypeObject *ob_type;
+#ifndef ANOTA_LABEL_SIDE_TABLE
+    Py_ssize_t ob_anota_taint_id;
+#endif
 } PyObject;
 
 /* Cast argument to PyObject* type. */

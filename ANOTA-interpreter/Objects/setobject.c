@@ -32,6 +32,7 @@
 */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
 #include <stddef.h>               // offsetof()
 
@@ -816,11 +817,17 @@ static PyObject *setiter_iternext(setiterobject *si)
     mask = so->mask;
     while (i <= mask && (entry[i].key == NULL || entry[i].key == dummy))
         i++;
-    si->si_pos = i+1;
-    if (i > mask)
+    if (i > mask) {
+        si->si_pos = i+1;
         goto fail;
-    si->len--;
+    }
     key = entry[i].key;
+    if (_PyAnota_CheckReadObject(NULL, (PyObject *)so) < 0 ||
+        _PyAnota_CheckReadObject(NULL, key) < 0) {
+        return NULL;
+    }
+    si->si_pos = i+1;
+    si->len--;
     Py_INCREF(key);
     return key;
 

@@ -39,6 +39,7 @@ BaseException
       |    +-- TimeoutError
       +-- ReferenceError
       +-- RuntimeError
+      |    +-- AnotaViolation
       |    +-- NotImplementedError
       |    +-- RecursionError
       +-- SyntaxError

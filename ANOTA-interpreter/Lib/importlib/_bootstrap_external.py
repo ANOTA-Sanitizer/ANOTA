@@ -954,6 +954,13 @@ class SourceLoader(_LoaderBasics):
         bytecode, set_data must also be implemented.
 
         """
+        previous = _imp._anota_import_enter()
+        try:
+            return self._get_code_unmarked(fullname)
+        finally:
+            _imp._anota_import_leave(previous)
+
+    def _get_code_unmarked(self, fullname):
         source_path = self.get_filename(fullname)
         source_mtime = None
         source_bytes = None
@@ -1132,6 +1139,13 @@ class SourcelessFileLoader(FileLoader, _LoaderBasics):
     """Loader which handles sourceless file imports."""
 
     def get_code(self, fullname):
+        previous = _imp._anota_import_enter()
+        try:
+            return self._get_code_unmarked(fullname)
+        finally:
+            _imp._anota_import_leave(previous)
+
+    def _get_code_unmarked(self, fullname):
         path = self.get_filename(fullname)
         data = self.get_data(path)
         # Call _classify_pyc to do basic validation of the pyc but ignore the

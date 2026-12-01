@@ -1,0 +1,4 @@
+# outputs of ./run.sh
+*.log
+work/
+pip-freeze*.txt

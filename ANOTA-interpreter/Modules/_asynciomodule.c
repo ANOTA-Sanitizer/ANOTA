@@ -1,4 +1,5 @@
 #include "Python.h"
+#include "pycore_anota_label.h"
 #include "pycore_pyerrors.h"      // _PyErr_ClearExcState()
 #include <stddef.h>               // offsetof()
 
@@ -1601,6 +1602,7 @@ FutureIter_dealloc(futureiterobject *it)
     Py_CLEAR(it->future);
 
     if (fi_freelist_len < FI_FREELIST_MAXLEN) {
+        _PyAnotaLabel_Retire(it);
         fi_freelist_len++;
         it->future = (FutureObj*) fi_freelist;
         fi_freelist = it;
@@ -1794,6 +1796,7 @@ future_new_iter(PyObject *fut)
         fi_freelist = (futureiterobject*) it->future;
         it->future = NULL;
         _Py_NewReference((PyObject*) it);
+        _PyAnotaLabel_NewLifetime((PyObject *)it);
     }
     else {
         it = PyObject_GC_New(futureiterobject, &FutureIterType);

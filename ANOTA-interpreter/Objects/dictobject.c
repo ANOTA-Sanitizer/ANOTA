@@ -111,6 +111,7 @@ converting the dict to the combined table.
 #define PyDict_MINSIZE 8
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_bitutils.h" // _Py_bit_length
 #include "pycore_gc.h"       // _PyObject_GC_IS_TRACKED()
 #include "pycore_object.h"   // _PyObject_GC_TRACK()
@@ -658,6 +659,7 @@ new_dict(PyDictKeysObject *keys, PyObject **values)
         assert (mp != NULL);
         assert (Py_IS_TYPE(mp, &PyDict_Type));
         _Py_NewReference((PyObject *)mp);
+        _PyAnotaLabel_NewLifetime((PyObject *)mp);
     }
     else {
         mp = PyObject_GC_New(PyDictObject, &PyDict_Type);
@@ -1070,6 +1072,7 @@ insertdict(PyDictObject *mp, PyObject *key, Py_hash_t hash, PyObject *value)
 {
     PyObject *old_value;
     PyDictKeyEntry *ep;
+    uint64_t anota_gen = _PyAnota_WatchGeneration;
 
     Py_INCREF(key);
     Py_INCREF(value);
@@ -1080,6 +1083,9 @@ insertdict(PyDictObject *mp, PyObject *key, Py_hash_t hash, PyObject *value)
 
     Py_ssize_t ix = mp->ma_keys->dk_lookup(mp, key, hash, &old_value);
     if (ix == DKIX_ERROR)
+        goto Fail;
+    if (anota_gen != _PyAnota_WatchGeneration &&
+        _PyAnota_CheckMergeEntry((PyObject *)mp, key, value) < 0)
         goto Fail;
 
     MAINTAIN_TRACKING(mp, key, value);
@@ -1505,6 +1511,7 @@ _PyDict_GetItem_KnownHash(PyObject *op, PyObject *key, Py_hash_t hash)
 PyObject *
 PyDict_GetItemWithError(PyObject *op, PyObject *key)
 {
+    if (_PyAnota_CheckReadItem(NULL, (PyObject *)op, key) < 0) return NULL;
     Py_ssize_t ix;
     Py_hash_t hash;
     PyDictObject*mp = (PyDictObject *)op;
@@ -1615,6 +1622,7 @@ PyDict_SetItem(PyObject *op, PyObject *key, PyObject *value)
         if (hash == -1)
             return -1;
     }
+    if (_PyAnota_CheckDictStore(op, key, value) < 0) return -1;
 
     if (mp->ma_keys == Py_EMPTY_KEYS) {
         return insert_to_emptydict(mp, key, hash, value);
@@ -1637,6 +1645,7 @@ _PyDict_SetItem_KnownHash(PyObject *op, PyObject *key, PyObject *value,
     assert(value);
     assert(hash != -1);
     mp = (PyDictObject *)op;
+    if (_PyAnota_CheckDictStore(op, key, value) < 0) return -1;
 
     if (mp->ma_keys == Py_EMPTY_KEYS) {
         return insert_to_emptydict(mp, key, hash, value);
@@ -1681,6 +1690,7 @@ PyDict_DelItem(PyObject *op, PyObject *key)
         if (hash == -1)
             return -1;
     }
+    if (_PyAnota_CheckDictStore(op, key, NULL) < 0) return -1;
 
     return _PyDict_DelItem_KnownHash(op, key, hash);
 }
@@ -1699,6 +1709,7 @@ _PyDict_DelItem_KnownHash(PyObject *op, PyObject *key, Py_hash_t hash)
     assert(key);
     assert(hash != -1);
     mp = (PyDictObject *)op;
+
     ix = (mp->ma_keys->dk_lookup)(mp, key, hash, &old_value);
     if (ix == DKIX_ERROR)
         return -1;
@@ -1989,7 +2000,8 @@ _PyDict_FromKeys(PyObject *cls, PyObject *iterable, PyObject *value)
             }
 
             while (_PyDict_Next(iterable, &pos, &key, &oldvalue, &hash)) {
-                if (insertdict(mp, key, hash, value)) {
+                if (_PyAnota_CheckMergeEntry(d, key, value) < 0 ||
+                    insertdict(mp, key, hash, value)) {
                     Py_DECREF(d);
                     return NULL;
                 }
@@ -2008,7 +2020,8 @@ _PyDict_FromKeys(PyObject *cls, PyObject *iterable, PyObject *value)
             }
 
             while (_PySet_NextEntry(iterable, &pos, &key, &hash)) {
-                if (insertdict(mp, key, hash, value)) {
+                if (_PyAnota_CheckMergeEntry(d, key, value) < 0 ||
+                    insertdict(mp, key, hash, value)) {
                     Py_DECREF(d);
                     return NULL;
                 }
@@ -2081,6 +2094,7 @@ dict_dealloc(PyDictObject *mp)
     assert(state->numfree != -1);
 #endif
     if (state->numfree < PyDict_MAXFREELIST && Py_IS_TYPE(mp, &PyDict_Type)) {
+        _PyAnotaLabel_Retire(mp);
         state->free_list[state->numfree++] = mp;
     }
     else {
@@ -2093,6 +2107,7 @@ dict_dealloc(PyDictObject *mp)
 static PyObject *
 dict_repr(PyDictObject *mp)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)mp, 0) < 0) return NULL;
     Py_ssize_t i;
     PyObject *key = NULL, *value = NULL;
     _PyUnicodeWriter writer;
@@ -2182,6 +2197,7 @@ dict_length(PyDictObject *mp)
 static PyObject *
 dict_subscript(PyDictObject *mp, PyObject *key)
 {
+    if (_PyAnota_CheckReadItem(NULL, (PyObject *)mp, key) < 0) return NULL;
     Py_ssize_t ix;
     Py_hash_t hash;
     PyObject *value;
@@ -2204,7 +2220,7 @@ dict_subscript(PyDictObject *mp, PyObject *key)
             if (missing != NULL) {
                 res = PyObject_CallOneArg(missing, key);
                 Py_DECREF(missing);
-                return res;
+                return _PyAnota_ReadResult(res);
             }
             else if (PyErr_Occurred())
                 return NULL;
@@ -2213,7 +2229,7 @@ dict_subscript(PyDictObject *mp, PyObject *key)
         return NULL;
     }
     Py_INCREF(value);
-    return value;
+    return _PyAnota_ReadResult(value);
 }
 
 static int
@@ -2443,6 +2459,7 @@ dict_update_common(PyObject *self, PyObject *args, PyObject *kwds,
 static PyObject *
 dict_update(PyObject *self, PyObject *args, PyObject *kwds)
 {
+    if (_PyAnota_CheckWriteObject(NULL, self) < 0) return NULL;
     if (dict_update_common(self, args, kwds, "update") != -1)
         Py_RETURN_NONE;
     return NULL;
@@ -2543,8 +2560,41 @@ Return:
     return Py_SAFE_DOWNCAST(i, Py_ssize_t, int);
 }
 
+int
+_PyAnota_DictExactStrKeys(PyObject *op)
+{
+    return PyDict_Check(op) &&
+           ((PyDictObject *)op)->ma_keys->dk_lookup != lookdict;
+}
+
+static int
+anota_check_merge(PyObject *a, PyObject *b)
+{
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    if (!_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) return 0;
+    if (a == NULL || b == NULL || !PyDict_Check(a)) return 0;
+    if (_PyAnota_CheckAllMembers(b, 0) < 0) return -1;
+    if (_PyAnota_CheckWriteObject(NULL, a) < 0) return -1;
+    if (PyDict_Check(b)) {
+        while (PyDict_Next(b, &pos, &key, &value)) {
+            if (_PyAnota_CheckMergeEntry(a, key, value) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static int dict_merge_impl(PyObject *a, PyObject *b, int override);
+
 static int
 dict_merge(PyObject *a, PyObject *b, int override)
+{
+    if (anota_check_merge(a, b) < 0) return -1;
+    return dict_merge_impl(a, b, override);
+}
+
+static int
+dict_merge_impl(PyObject *a, PyObject *b, int override)
 {
     PyDictObject *mp, *other;
     Py_ssize_t i, n;
@@ -2631,6 +2681,12 @@ dict_merge(PyObject *a, PyObject *b, int override)
                 int err = 0;
                 Py_INCREF(key);
                 Py_INCREF(value);
+                if (_PyAnota_CheckReadEntry(b, key) < 0 ||
+                    _PyAnota_CheckMergeEntry(a, key, value) < 0) {
+                    Py_DECREF(value);
+                    Py_DECREF(key);
+                    return -1;
+                }
                 if (override == 1)
                     err = insertdict(mp, key, hash, value);
                 else {
@@ -2745,8 +2801,27 @@ dict_copy(PyDictObject *mp, PyObject *Py_UNUSED(ignored))
     return PyDict_Copy((PyObject*)mp);
 }
 
+static PyObject *dict_copy_impl(PyObject *o);
+
 PyObject *
 PyDict_Copy(PyObject *o)
+{
+    if (_PyAnota_CheckAllMembers((PyObject *)o, 0) < 0) return NULL;
+    return dict_copy_impl(o);
+}
+
+PyObject *
+_PyAnota_DictCopyNative(PyObject *o)
+{
+    if (o != NULL && _PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+        _PyAnota_WatchCheckAll(o, _PyAnota_WATCH_R | _PyAnota_WATCH_LOCATIONS) < 0) {
+        return NULL;
+    }
+    return dict_copy_impl(o);
+}
+
+static PyObject *
+dict_copy_impl(PyObject *o)
 {
     PyObject *copy;
     PyDictObject *mp;
@@ -2832,7 +2907,7 @@ PyDict_Copy(PyObject *o)
     copy = PyDict_New();
     if (copy == NULL)
         return NULL;
-    if (dict_merge(copy, o, 1) == 0)
+    if (dict_merge_impl(copy, o, 1) == 0)
         return copy;
     Py_DECREF(copy);
     return NULL;
@@ -2851,6 +2926,7 @@ PyDict_Size(PyObject *mp)
 PyObject *
 PyDict_Keys(PyObject *mp)
 {
+    if (_PyAnota_CheckReadObject(NULL, mp) < 0) return NULL;
     if (mp == NULL || !PyDict_Check(mp)) {
         PyErr_BadInternalCall();
         return NULL;
@@ -2861,6 +2937,7 @@ PyDict_Keys(PyObject *mp)
 PyObject *
 PyDict_Values(PyObject *mp)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)mp, 0) < 0) return NULL;
     if (mp == NULL || !PyDict_Check(mp)) {
         PyErr_BadInternalCall();
         return NULL;
@@ -2871,6 +2948,7 @@ PyDict_Values(PyObject *mp)
 PyObject *
 PyDict_Items(PyObject *mp)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)mp, 0) < 0) return NULL;
     if (mp == NULL || !PyDict_Check(mp)) {
         PyErr_BadInternalCall();
         return NULL;
@@ -2902,13 +2980,19 @@ dict_equal(PyDictObject *a, PyDictObject *b)
             int cmp;
             PyObject *bval;
             PyObject *key = ep->me_key;
+            Py_hash_t hash = ep->me_hash;
             /* temporarily bump aval's refcount to ensure it stays
                alive until we're done with it */
             Py_INCREF(aval);
             /* ditto for key */
             Py_INCREF(key);
+            if (_PyAnota_CheckReadEntry((PyObject *)a, key) < 0) {
+                Py_DECREF(key);
+                Py_DECREF(aval);
+                return -1;
+            }
             /* reuse the known hash value */
-            b->ma_keys->dk_lookup(b, key, ep->me_hash, &bval);
+            Py_ssize_t bix = b->ma_keys->dk_lookup(b, key, hash, &bval);
             if (bval == NULL) {
                 Py_DECREF(key);
                 Py_DECREF(aval);
@@ -2916,7 +3000,17 @@ dict_equal(PyDictObject *a, PyDictObject *b)
                     return -1;
                 return 0;
             }
+            PyObject *bkey = bix >= 0 ? DK_ENTRIES(b->ma_keys)[bix].me_key : key;
             Py_INCREF(bval);
+            Py_INCREF(bkey);
+            if (_PyAnota_CheckReadEntry((PyObject *)b, bkey) < 0) {
+                Py_DECREF(bkey);
+                Py_DECREF(bval);
+                Py_DECREF(key);
+                Py_DECREF(aval);
+                return -1;
+            }
+            Py_DECREF(bkey);
             cmp = PyObject_RichCompareBool(aval, bval, Py_EQ);
             Py_DECREF(key);
             Py_DECREF(aval);
@@ -2931,6 +3025,10 @@ dict_equal(PyDictObject *a, PyDictObject *b)
 static PyObject *
 dict_richcompare(PyObject *v, PyObject *w, int op)
 {
+    if (PyDict_Check(v) && PyDict_Check(w) && (op == Py_EQ || op == Py_NE) &&
+        (_PyAnota_CheckReadObject(NULL, v) < 0 || _PyAnota_CheckReadObject(NULL, w) < 0)) {
+        return NULL;
+    }
     int cmp;
     PyObject *res;
 
@@ -2997,6 +3095,7 @@ static PyObject *
 dict_get_impl(PyDictObject *self, PyObject *key, PyObject *default_value)
 /*[clinic end generated code: output=bba707729dee05bf input=279ddb5790b6b107]*/
 {
+    if (_PyAnota_CheckReadItem(NULL, (PyObject *)self, key) < 0) return NULL;
     PyObject *val = NULL;
     Py_hash_t hash;
     Py_ssize_t ix;
@@ -3014,7 +3113,7 @@ dict_get_impl(PyDictObject *self, PyObject *key, PyObject *default_value)
         val = default_value;
     }
     Py_INCREF(val);
-    return val;
+    return _PyAnota_ReadResult(val);
 }
 
 PyObject *
@@ -3035,7 +3134,9 @@ PyDict_SetDefault(PyObject *d, PyObject *key, PyObject *defaultobj)
         if (hash == -1)
             return NULL;
     }
+    if (_PyAnota_CheckReadItem(NULL, d, key) < 0) return NULL;
     if (mp->ma_keys == Py_EMPTY_KEYS) {
+        if (_PyAnota_CheckDictStore(d, key, defaultobj) < 0) return NULL;
         if (insert_to_emptydict(mp, key, hash, defaultobj) < 0) {
             return NULL;
         }
@@ -3051,6 +3152,8 @@ PyDict_SetDefault(PyObject *d, PyObject *key, PyObject *defaultobj)
     if (ix == DKIX_ERROR)
         return NULL;
 
+    if ((ix == DKIX_EMPTY || value == NULL) &&
+        _PyAnota_CheckDictStore(d, key, defaultobj) < 0) return NULL;
     if (_PyDict_HasSplitTable(mp) &&
         ((ix >= 0 && value == NULL && mp->ma_used != ix) ||
          (ix == DKIX_EMPTY && mp->ma_used != mp->ma_keys->dk_nentries))) {
@@ -3125,16 +3228,18 @@ dict_setdefault_impl(PyDictObject *self, PyObject *key,
                      PyObject *default_value)
 /*[clinic end generated code: output=f8c1101ebf69e220 input=0f063756e815fd9d]*/
 {
+    if (_PyAnota_CheckReadItem(NULL, (PyObject *)self, key) < 0) return NULL;
     PyObject *val;
 
     val = PyDict_SetDefault((PyObject *)self, key, default_value);
     Py_XINCREF(val);
-    return val;
+    return _PyAnota_ReadResult(val);
 }
 
 static PyObject *
 dict_clear(PyDictObject *mp, PyObject *Py_UNUSED(ignored))
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)mp, 1) < 0) return NULL;
     PyDict_Clear((PyObject *)mp);
     Py_RETURN_NONE;
 }
@@ -3156,7 +3261,22 @@ static PyObject *
 dict_pop_impl(PyDictObject *self, PyObject *key, PyObject *default_value)
 /*[clinic end generated code: output=3abb47b89f24c21c input=e221baa01044c44c]*/
 {
-    return _PyDict_Pop((PyObject*)self, key, default_value);
+    Py_hash_t hash;
+    if (self->ma_used == 0) {
+        if (_PyAnota_CheckReadItem(NULL, (PyObject *)self, key) < 0) return NULL;
+        if (_PyAnota_CheckDictStore((PyObject *)self, key, NULL) < 0) return NULL;
+        return _PyAnota_ReadResult(_PyDict_Pop((PyObject *)self, key, default_value));
+    }
+    if (!PyUnicode_CheckExact(key) ||
+        (hash = ((PyASCIIObject *) key)->hash) == -1) {
+        hash = PyObject_Hash(key);
+        if (hash == -1)
+            return NULL;
+    }
+    if (_PyAnota_CheckReadItem(NULL, (PyObject *)self, key) < 0) return NULL;
+    if (_PyAnota_CheckDictStore((PyObject *)self, key, NULL) < 0) return NULL;
+    return _PyAnota_ReadResult(
+        _PyDict_Pop_KnownHash((PyObject *)self, key, hash, default_value));
 }
 
 /*[clinic input]
@@ -3172,6 +3292,8 @@ static PyObject *
 dict_popitem_impl(PyDictObject *self)
 /*[clinic end generated code: output=e65fcb04420d230d input=1c38a49f21f64941]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 0) < 0) return NULL;
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 1) < 0) return NULL;
     Py_ssize_t i, j;
     PyDictKeyEntry *ep0, *ep;
     PyObject *res;
@@ -3777,9 +3899,14 @@ dictiter_iternextkey(dictiterobject *di)
                         "dictionary keys changed during iteration");
         goto fail;
     }
+    Py_INCREF(key);
+    if (_PyAnota_CheckReadObject(NULL, (PyObject *)d) < 0 ||
+        _PyAnota_CheckReadObject(NULL, key) < 0) {
+        Py_DECREF(key);
+        return NULL;
+    }
     di->di_pos = i+1;
     di->len--;
-    Py_INCREF(key);
     return key;
 
 fail:
@@ -3864,9 +3991,14 @@ dictiter_iternextvalue(dictiterobject *di)
                         "dictionary keys changed during iteration");
         goto fail;
     }
+    Py_INCREF(value);
+    if (_PyAnota_CheckReadEntry((PyObject *)d, DK_ENTRIES(d->ma_keys)[i].me_key) < 0 ||
+        _PyAnota_CheckReadObject(NULL, value) < 0) {
+        Py_DECREF(value);
+        return NULL;
+    }
     di->di_pos = i+1;
     di->len--;
-    Py_INCREF(value);
     return value;
 
 fail:
@@ -3953,10 +4085,17 @@ dictiter_iternextitem(dictiterobject *di)
                         "dictionary keys changed during iteration");
         goto fail;
     }
-    di->di_pos = i+1;
-    di->len--;
     Py_INCREF(key);
     Py_INCREF(value);
+    if (_PyAnota_CheckReadEntry((PyObject *)d, key) < 0 ||
+        _PyAnota_CheckReadObject(NULL, key) < 0 ||
+        _PyAnota_CheckReadObject(NULL, value) < 0) {
+        Py_DECREF(key);
+        Py_DECREF(value);
+        return NULL;
+    }
+    di->di_pos = i+1;
+    di->len--;
     result = di->di_result;
     if (Py_REFCNT(result) == 1) {
         PyObject *oldkey = PyTuple_GET_ITEM(result, 0);
@@ -4063,20 +4202,31 @@ dictreviter_iternext(dictiterobject *di)
         key = entry_ptr->me_key;
         value = entry_ptr->me_value;
     }
+    Py_INCREF(key);
+    Py_INCREF(value);
+    if ((Py_IS_TYPE(di, &PyDictRevIterKey_Type)
+         ? _PyAnota_CheckReadObject(NULL, (PyObject *)d)
+         : _PyAnota_CheckReadEntry((PyObject *)d, key)) < 0 ||
+        (!Py_IS_TYPE(di, &PyDictRevIterValue_Type) &&
+         _PyAnota_CheckReadObject(NULL, key) < 0) ||
+        (!Py_IS_TYPE(di, &PyDictRevIterKey_Type) &&
+         _PyAnota_CheckReadObject(NULL, value) < 0)) {
+        Py_DECREF(key);
+        Py_DECREF(value);
+        return NULL;
+    }
     di->di_pos = i-1;
     di->len--;
 
     if (Py_IS_TYPE(di, &PyDictRevIterKey_Type)) {
-        Py_INCREF(key);
+        Py_DECREF(value);
         return key;
     }
     else if (Py_IS_TYPE(di, &PyDictRevIterValue_Type)) {
-        Py_INCREF(value);
+        Py_DECREF(key);
         return value;
     }
     else if (Py_IS_TYPE(di, &PyDictRevIterItem_Type)) {
-        Py_INCREF(key);
-        Py_INCREF(value);
         result = di->di_result;
         if (Py_REFCNT(result) == 1) {
             PyObject *oldkey = PyTuple_GET_ITEM(result, 0);
@@ -5007,6 +5157,10 @@ PyObject_GenericGetDict(PyObject *obj, void *context)
         }
     }
     Py_XINCREF(dict);
+    if (dict != NULL && _PyAnota_NoteDict(obj) < 0) {
+        Py_DECREF(dict);
+        return NULL;
+    }
     return dict;
 }
 

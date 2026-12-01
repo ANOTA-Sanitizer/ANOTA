@@ -2,6 +2,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include "Python.h"
+#include "anota_taint.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
 #include "pycore_bytes_methods.h"
 #include "pycore_object.h"
@@ -49,6 +50,7 @@ bytearray_getbuffer(PyByteArrayObject *obj, Py_buffer *view, int flags)
         return -1;
     }
     ptr = (void *) PyByteArray_AS_STRING(obj);
+    (void)_PyAnotaTaint_ExportBuffer((PyObject *)obj, ptr, Py_SIZE(obj));
     /* cannot fail if view != NULL and readonly == 0 */
     (void)PyBuffer_FillInfo(view, (PyObject*)obj, ptr, Py_SIZE(obj), 0, flags);
     obj->ob_exports++;
@@ -143,6 +145,12 @@ PyByteArray_FromStringAndSize(const char *bytes, Py_ssize_t size)
     new->ob_start = new->ob_bytes;
     new->ob_exports = 0;
 
+    if (bytes != NULL && size > 0 &&
+        _PyAnotaTaint_ImportBuffer((PyObject *)new, bytes, size) < 0) {
+        Py_DECREF(new);
+        return NULL;
+    }
+
     return (PyObject *)new;
 }
 
@@ -161,6 +169,8 @@ PyByteArray_AsString(PyObject *self)
     assert(self != NULL);
     assert(PyByteArray_Check(self));
 
+    (void)_PyAnotaTaint_ExportBuffer(self, PyByteArray_AS_STRING(self),
+                                     PyByteArray_GET_SIZE(self));
     return PyByteArray_AS_STRING(self);
 }
 

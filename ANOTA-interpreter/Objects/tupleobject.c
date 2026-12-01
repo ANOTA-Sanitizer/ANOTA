@@ -2,6 +2,7 @@
 /* Tuple object implementation */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
 #include "pycore_gc.h"            // _PyObject_GC_IS_TRACKED()
 #include "pycore_initconfig.h"    // _PyStatus_OK()
@@ -86,6 +87,7 @@ tuple_alloc(Py_ssize_t size)
         Py_SET_TYPE(op, &PyTuple_Type);
 #endif
         _Py_NewReference((PyObject *)op);
+        _PyAnotaLabel_NewLifetime((PyObject *)op);
     }
     else
 #endif
@@ -285,6 +287,7 @@ tupledealloc(PyTupleObject *op)
             && state->numfree[len] < PyTuple_MAXFREELIST
             && Py_IS_TYPE(op, &PyTuple_Type))
         {
+            _PyAnotaLabel_Retire(op);
             op->ob_item[0] = (PyObject *) state->free_list[len];
             state->numfree[len]++;
             state->free_list[len] = op;
@@ -303,6 +306,9 @@ done:
 static PyObject *
 tuplerepr(PyTupleObject *v)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)v, 0) < 0) {
+        return NULL;
+    }
     Py_ssize_t i, n;
     _PyUnicodeWriter writer;
 
@@ -342,6 +348,8 @@ tuplerepr(PyTupleObject *v)
                 goto error;
         }
 
+        if (_PyAnota_CheckIterItem((PyObject *)v, i, v->ob_item[i]) < 0)
+            goto error;
         s = PyObject_Repr(v->ob_item[i]);
         if (s == NULL)
             goto error;
@@ -405,11 +413,17 @@ error:
 static Py_hash_t
 tuplehash(PyTupleObject *v)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)v, 0) < 0) {
+        return -1;
+    }
     Py_ssize_t i, len = Py_SIZE(v);
     PyObject **item = v->ob_item;
 
     Py_uhash_t acc = _PyHASH_XXPRIME_5;
     for (i = 0; i < len; i++) {
+        if (_PyAnota_CheckIterItem((PyObject *)v, i, item[i]) < 0) {
+            return -1;
+        }
         Py_uhash_t lane = PyObject_Hash(item[i]);
         if (lane == (Py_uhash_t)-1) {
             return -1;
@@ -437,11 +451,18 @@ tuplelength(PyTupleObject *a)
 static int
 tuplecontains(PyTupleObject *a, PyObject *el)
 {
+    if (_PyAnota_CheckReadObject(NULL, (PyObject *)a) < 0) {
+        return -1;
+    }
     Py_ssize_t i;
     int cmp;
 
     for (i = 0, cmp = 0 ; cmp == 0 && i < Py_SIZE(a); ++i)
+    {
+        if (_PyAnota_CheckIterItem((PyObject *)a, i, PyTuple_GET_ITEM(a, i)) < 0)
+            return -1;
         cmp = PyObject_RichCompareBool(PyTuple_GET_ITEM(a, i), el, Py_EQ);
+    }
     return cmp;
 }
 
@@ -452,8 +473,11 @@ tupleitem(PyTupleObject *a, Py_ssize_t i)
         PyErr_SetString(PyExc_IndexError, "tuple index out of range");
         return NULL;
     }
+    if (_PyAnota_CheckIndex((PyObject *)a, i, 0) < 0) {
+        return NULL;
+    }
     Py_INCREF(a->ob_item[i]);
-    return a->ob_item[i];
+    return _PyAnota_ReadResult(a->ob_item[i]);
 }
 
 PyObject *
@@ -481,6 +505,15 @@ static PyObject *
 tupleslice(PyTupleObject *a, Py_ssize_t ilow,
            Py_ssize_t ihigh)
 {
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        Py_ssize_t lo = ilow < 0 ? 0 : ilow, hi = ihigh > Py_SIZE(a) ? Py_SIZE(a) : ihigh;
+        if (hi < lo) {
+            hi = lo;
+        }
+        if (_PyAnota_CheckPositions((PyObject *)a, lo, hi, 0) < 0) {
+            return NULL;
+        }
+    }
     if (ilow < 0)
         ilow = 0;
     if (ihigh > Py_SIZE(a))
@@ -507,6 +540,10 @@ PyTuple_GetSlice(PyObject *op, Py_ssize_t i, Py_ssize_t j)
 static PyObject *
 tupleconcat(PyTupleObject *a, PyObject *bb)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)a, 0) < 0 ||
+        (PyTuple_Check(bb) && _PyAnota_CheckAllMembers(bb, 0) < 0)) {
+        return NULL;
+    }
     Py_ssize_t size;
     Py_ssize_t i;
     PyObject **src, **dest;
@@ -558,6 +595,9 @@ tupleconcat(PyTupleObject *a, PyObject *bb)
 static PyObject *
 tuplerepeat(PyTupleObject *a, Py_ssize_t n)
 {
+    if (n > 0 && _PyAnota_CheckAllMembers((PyObject *)a, 0) < 0) {
+        return NULL;
+    }
     Py_ssize_t i, j;
     Py_ssize_t size;
     PyTupleObject *np;
@@ -624,6 +664,9 @@ tuple_index_impl(PyTupleObject *self, PyObject *value, Py_ssize_t start,
         stop = Py_SIZE(self);
     }
     for (i = start; i < stop; i++) {
+        if (_PyAnota_CheckIterItem((PyObject *)self, i, self->ob_item[i]) < 0) {
+            return NULL;
+        }
         int cmp = PyObject_RichCompareBool(self->ob_item[i], value, Py_EQ);
         if (cmp > 0)
             return PyLong_FromSsize_t(i);
@@ -647,10 +690,16 @@ static PyObject *
 tuple_count(PyTupleObject *self, PyObject *value)
 /*[clinic end generated code: output=aa927affc5a97605 input=531721aff65bd772]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 0) < 0) {
+        return NULL;
+    }
     Py_ssize_t count = 0;
     Py_ssize_t i;
 
     for (i = 0; i < Py_SIZE(self); i++) {
+        if (_PyAnota_CheckIterItem((PyObject *)self, i, self->ob_item[i]) < 0) {
+            return NULL;
+        }
         int cmp = PyObject_RichCompareBool(self->ob_item[i], value, Py_EQ);
         if (cmp > 0)
             count++;
@@ -673,6 +722,10 @@ tupletraverse(PyTupleObject *o, visitproc visit, void *arg)
 static PyObject *
 tuplerichcompare(PyObject *v, PyObject *w, int op)
 {
+    if (PyTuple_Check(v) && PyTuple_Check(w) &&
+        (_PyAnota_CheckReadObject(NULL, v) < 0 || _PyAnota_CheckReadObject(NULL, w) < 0)) {
+        return NULL;
+    }
     PyTupleObject *vt, *wt;
     Py_ssize_t i;
     Py_ssize_t vlen, wlen;
@@ -698,6 +751,10 @@ tuplerichcompare(PyObject *v, PyObject *w, int op)
      * vlen and wlen across the comparison calls.
      */
     for (i = 0; i < vlen && i < wlen; i++) {
+        if (_PyAnota_CheckIterItem(v, i, vt->ob_item[i]) < 0 ||
+            _PyAnota_CheckIterItem(w, i, wt->ob_item[i]) < 0) {
+            return NULL;
+        }
         int k = PyObject_RichCompareBool(vt->ob_item[i],
                                          wt->ob_item[i], Py_EQ);
         if (k < 0)
@@ -720,6 +777,10 @@ tuplerichcompare(PyObject *v, PyObject *w, int op)
     }
 
     /* Compare the final item again using the proper operator */
+    if (_PyAnota_CheckIterItem(v, i, vt->ob_item[i]) < 0 ||
+        _PyAnota_CheckIterItem(w, i, wt->ob_item[i]) < 0) {
+        return NULL;
+    }
     return PyObject_RichCompare(vt->ob_item[i], wt->ob_item[i], op);
 }
 
@@ -834,6 +895,9 @@ tuplesubscript(PyTupleObject* self, PyObject* item)
         }
         slicelength = PySlice_AdjustIndices(PyTuple_GET_SIZE(self), &start,
                                             &stop, step);
+        if (_PyAnota_CheckSlice((PyObject *)self, start, step, slicelength, 0) < 0) {
+            return NULL;
+        }
 
         if (slicelength <= 0) {
             return tuple_get_empty();
@@ -1089,6 +1153,10 @@ tupleiter_next(tupleiterobject *it)
     assert(PyTuple_Check(seq));
 
     if (it->it_index < PyTuple_GET_SIZE(seq)) {
+        if (_PyAnota_CheckIterItem((PyObject *)seq, it->it_index,
+                                   PyTuple_GET_ITEM(seq, it->it_index)) < 0) {
+            return NULL;
+        }
         item = PyTuple_GET_ITEM(seq, it->it_index);
         ++it->it_index;
         Py_INCREF(item);

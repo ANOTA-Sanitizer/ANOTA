@@ -1,4 +1,5 @@
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_long.h"          // _PyLong_GetZero()
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #include "pycore_object.h"        // _PyObject_GC_TRACK
@@ -46,6 +47,50 @@ static void partial_setvectorcall(partialobject *pto);
 static struct PyModuleDef _functools_module;
 static PyObject *
 partial_call(partialobject *pto, PyObject *args, PyObject *kwargs);
+
+static int
+anota_partial_args(partialobject *pto, int positions)
+{
+    Py_ssize_t n = PyTuple_GET_SIZE(pto->args);
+    if (positions && n > 0 &&
+        _PyAnota_CheckPositions(pto->args, 0, n, 0) < 0) {
+        return -1;
+    }
+    if (!_PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR)) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(pto->args); i++) {
+        if (_PyAnota_WatchCheckObject(PyTuple_GET_ITEM(pto->args, i),
+                                      _PyAnota_WATCH_R) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+anota_partial_kw(PyObject *kwargs2, PyObject **stored, Py_ssize_t nstored)
+{
+    PyObject *k, *v;
+    Py_ssize_t pos = 0, j = 0;
+    if (!_PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) || kwargs2 == NULL) {
+        return 0;
+    }
+    while (PyDict_Next(kwargs2, &pos, &k, &v)) {
+        if (stored != NULL) {
+            if (j >= nstored) {
+                break;
+            }
+            if (v != stored[j++]) {
+                continue;
+            }
+        }
+        if (_PyAnota_WatchCheckObject(v, _PyAnota_WATCH_R) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
 
 static inline _functools_state *
 get_functools_state_by_type(PyTypeObject *type)
@@ -207,6 +252,9 @@ partial_vectorcall(partialobject *pto, PyObject *const *args,
     if (PyDict_GET_SIZE(pto->kw)) {
         return partial_vectorcall_fallback(tstate, pto, args, nargsf, kwnames);
     }
+    if (anota_partial_args(pto, 1) < 0) {
+        return NULL;
+    }
 
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     Py_ssize_t nargs_total = nargs;
@@ -284,6 +332,9 @@ partial_setvectorcall(partialobject *pto)
 static PyObject *
 partial_call(partialobject *pto, PyObject *args, PyObject *kwargs)
 {
+    if (anota_partial_args(pto, 0) < 0) {
+        return NULL;
+    }
     assert(PyCallable_Check(pto->fn));
     assert(PyTuple_Check(pto->args));
     assert(PyDict_Check(pto->kw));
@@ -299,16 +350,43 @@ partial_call(partialobject *pto, PyObject *args, PyObject *kwargs)
         /* bpo-27840, bpo-29318: dictionary of keyword parameters must be
            copied, because a function using "**kwargs" can modify the
            dictionary. */
-        kwargs2 = PyDict_Copy(pto->kw);
+        kwargs2 = _PyAnota_DictCopyNative(pto->kw);
         if (kwargs2 == NULL) {
             return NULL;
         }
 
-        if (kwargs != NULL) {
-            if (PyDict_Merge(kwargs2, kwargs, 1) != 0) {
+        PyObject **stored = NULL;
+        Py_ssize_t nstored = 0;
+        if (kwargs != NULL && PyDict_GET_SIZE(kwargs) > 0 &&
+            _PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+            PyObject *k, *v;
+            Py_ssize_t pos = 0;
+            stored = PyMem_Malloc(sizeof(PyObject *) *
+                                  (size_t)(PyDict_GET_SIZE(kwargs2) + 1));
+            if (stored == NULL) {
                 Py_DECREF(kwargs2);
+                PyErr_NoMemory();
                 return NULL;
             }
+            while (PyDict_Next(kwargs2, &pos, &k, &v)) {
+                Py_INCREF(v);
+                stored[nstored++] = v;
+            }
+        }
+        int rc = 0;
+        if (kwargs != NULL) {
+            rc = PyDict_Merge(kwargs2, kwargs, 1);
+        }
+        if (rc == 0) {
+            rc = anota_partial_kw(kwargs2, stored, stored ? nstored : 0);
+        }
+        for (Py_ssize_t i = 0; i < nstored; i++) {
+            Py_DECREF(stored[i]);
+        }
+        PyMem_Free(stored);
+        if (rc != 0) {
+            Py_DECREF(kwargs2);
+            return NULL;
         }
     }
 

@@ -14,6 +14,7 @@
 #include "pycore_object.h"
 #include <stddef.h>               // offsetof()
 #include "_iomodule.h"
+#include "anota_syscall.h"
 
 /*[clinic input]
 module _io
@@ -765,6 +766,8 @@ _io__IOBase_writelines(PyObject *self, PyObject *lines)
 
     if (iobase_check_closed(self))
         return NULL;
+
+    _PyAnotaSyscall_TOCTOU_WRITE(_PyIO_AnotaStreamFd(self), lines);
 
     iter = PyObject_GetIter(lines);
     if (iter == NULL)

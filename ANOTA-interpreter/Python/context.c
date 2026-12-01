@@ -352,6 +352,7 @@ _context_alloc(void)
         state->freelist = (PyContext *)ctx->ctx_weakreflist;
         ctx->ctx_weakreflist = NULL;
         _Py_NewReference((PyObject *)ctx);
+        _PyAnotaLabel_NewLifetime((PyObject *)ctx);
     }
     else {
         ctx = PyObject_GC_New(PyContext, &PyContext_Type);
@@ -475,6 +476,7 @@ context_tp_dealloc(PyContext *self)
     assert(state->numfree != -1);
 #endif
     if (state->numfree < CONTEXT_FREELIST_MAXLEN) {
+        _PyAnotaLabel_Retire(self);
         state->numfree++;
         self->ctx_weakreflist = (PyObject *)state->freelist;
         state->freelist = self;

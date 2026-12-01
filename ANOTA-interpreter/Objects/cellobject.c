@@ -1,6 +1,7 @@
 /* Cell object implementation */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_object.h"
 
 PyObject *
@@ -56,8 +57,11 @@ PyCell_Get(PyObject *op)
         PyErr_BadInternalCall();
         return NULL;
     }
+    if (_PyAnota_CheckCell(op, 0) < 0) {
+        return NULL;
+    }
     Py_XINCREF(((PyCellObject*)op)->ob_ref);
-    return PyCell_GET(op);
+    return _PyAnota_ReadResult(PyCell_GET(op));
 }
 
 int
@@ -66,6 +70,9 @@ PyCell_Set(PyObject *op, PyObject *obj)
     PyObject* oldobj;
     if (!PyCell_Check(op)) {
         PyErr_BadInternalCall();
+        return -1;
+    }
+    if (_PyAnota_CheckCell(op, 1) < 0) {
         return -1;
     }
     oldobj = PyCell_GET(op);
@@ -92,6 +99,10 @@ cell_richcompare(PyObject *a, PyObject *b, int op)
     /* both arguments should be instances of PyCellObject */
     if (!PyCell_Check(a) || !PyCell_Check(b)) {
         Py_RETURN_NOTIMPLEMENTED;
+    }
+
+    if (_PyAnota_CheckCell(a, 0) < 0 || _PyAnota_CheckCell(b, 0) < 0) {
+        return NULL;
     }
 
     /* compare cells by contents; empty cells come before anything else */
@@ -128,21 +139,31 @@ cell_clear(PyCellObject *op)
     return 0;
 }
 
+static int
+cell_check_contents(PyCellObject *op, int write)
+{
+    return _PyAnota_CheckCell((PyObject *)op, write);
+}
+
 static PyObject *
 cell_get_contents(PyCellObject *op, void *closure)
 {
+    if (cell_check_contents(op, 0) < 0)
+        return NULL;
     if (op->ob_ref == NULL)
     {
         PyErr_SetString(PyExc_ValueError, "Cell is empty");
         return NULL;
     }
     Py_INCREF(op->ob_ref);
-    return op->ob_ref;
+    return _PyAnota_ReadResult(op->ob_ref);
 }
 
 static int
 cell_set_contents(PyCellObject *op, PyObject *obj, void *Py_UNUSED(ignored))
 {
+    if (cell_check_contents(op, 1) < 0)
+        return -1;
     Py_XINCREF(obj);
     Py_XSETREF(op->ob_ref, obj);
     return 0;

@@ -745,6 +745,14 @@ def _get_pyc_source(self, path):
 # Get the code object associated with the module specified by
 # 'fullname'.
 def _get_module_code(self, fullname):
+    previous = _imp._anota_import_enter()
+    try:
+        return _get_module_code_unmarked(self, fullname)
+    finally:
+        _imp._anota_import_leave(previous)
+
+
+def _get_module_code_unmarked(self, fullname):
     path = _get_module_path(self, fullname)
     import_error = None
     for suffix, isbytecode, ispackage in _zip_searchorder:

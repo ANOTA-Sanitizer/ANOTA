@@ -151,6 +151,14 @@ STRINGLIB(bytes_join)(PyObject *sep, PyObject *iterable)
 error:
     res = NULL;
 done:
+    if (res != NULL && _PyAnotaTaint_InstalledOrigins != 0) {
+        _PyAnotaTaint_PropagateRef(sep, &res);
+        for (i = 0; i < nbufs && res != NULL; i++) {
+            if (buffers[i].obj != NULL) {
+                _PyAnotaTaint_PropagateRef(buffers[i].obj, &res);
+            }
+        }
+    }
     Py_DECREF(seq);
     for (i = 0; i < nbufs; i++)
         PyBuffer_Release(&buffers[i]);

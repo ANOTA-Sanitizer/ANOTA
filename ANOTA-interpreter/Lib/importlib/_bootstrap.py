@@ -920,6 +920,14 @@ def _find_spec_legacy(finder, name, path):
 
 def _find_spec(name, path, target=None):
     """Find a module's spec."""
+    previous = _imp._anota_import_enter()
+    try:
+        return _find_spec_unmarked(name, path, target)
+    finally:
+        _imp._anota_import_leave(previous)
+
+
+def _find_spec_unmarked(name, path, target=None):
     meta_path = sys.meta_path
     if meta_path is None:
         # PyImport_Cleanup() is running or has been called.

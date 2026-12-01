@@ -1,0 +1,18 @@
+--- a/label_studio/data_import/uploader.py
++++ b/label_studio/data_import/uploader.py
+@@ -66,6 +66,7 @@
+ 
+ 
+ def create_file_upload(request, project, file):
++    rule = ANOTA_SYSCALL.WRITE.BLOCK(PATH=os.path.join(settings.MEDIA_ROOT, settings.UPLOAD_DIR) + "/**")
+     instance = FileUpload(user=request.user, project=project, file=file)
+     if settings.SVG_SECURITY_CLEANUP:
+         content_type, encoding = mimetypes.guess_type(str(instance.file.name))
+@@ -75,6 +76,7 @@
+             instance.file.write(clean_xml)
+             instance.file.truncate()
+     instance.save()
++    CLEAR(rule)
+     return instance
+ 
+ 

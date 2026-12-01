@@ -12,6 +12,7 @@
 #include "pycore_object.h"
 #include "structmember.h"         // PyMemberDef
 #include "_iomodule.h"
+#include "anota_syscall.h"
 
 /*[clinic input]
 module _io
@@ -239,6 +240,17 @@ typedef struct {
     PyObject *dict;
     PyObject *weakreflist;
 } buffered;
+
+PyObject *
+_PyBuffered_AnotaRaw(PyObject *obj)
+{
+    if (obj == NULL || !(PyObject_TypeCheck(obj, &PyBufferedWriter_Type) ||
+                         PyObject_TypeCheck(obj, &PyBufferedRandom_Type))) {
+        return NULL;
+    }
+    buffered *self = (buffered *)obj;
+    return self->ok > 0 && !self->detached ? self->raw : NULL;
+}
 
 /*
     Implementation notes:
@@ -1930,6 +1942,8 @@ _io_BufferedWriter_write_impl(buffered *self, Py_buffer *buffer)
     Py_off_t offset;
 
     CHECK_INITIALIZED(self)
+
+    _PyAnotaSyscall_TOCTOU_WRITE(_PyFileIO_AnotaFd(self->raw), buffer->obj);
 
     if (!ENTER_BUFFERED(self))
         return NULL;

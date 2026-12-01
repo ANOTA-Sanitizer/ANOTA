@@ -1,17 +1,7 @@
 #include "Python.h"
 #include "anota_execution.h"
 
-/* Simple immediate condition checker used by ANOTA_EXECUTION.BLOCK.
- *
- * Python API:
- *
- *   ANOTA_EXECUTION.BLOCK(cond, msg=None)
- *
- * Semantics:
- *   - cond is any Python object; it is interpreted via PyObject_IsTrue().
- *   - If cond is truthy, BLOCK() returns None.
- *   - If cond is falsy, BLOCK() raises a RuntimeError (or a provided msg).
- */
+#include "anota_report.h"
 
 typedef struct {
     PyObject_HEAD
@@ -20,50 +10,118 @@ typedef struct {
 static PyTypeObject AnotaExecution_Type;
 static PyObject *anota_exec_singleton = NULL;
 
+static int
+anota_exec_check(PyObject *args, PyObject *kwargs, const char *name,
+                 int violation_when_true, int cond_optional)
+{
+    static char *kwlist[] = {"cond", "msg", NULL};
+    char format[32];
+    PyObject *cond = NULL;
+    PyObject *msg = NULL;
 
-/* --- ANOTA_EXECUTION.BLOCK implementation ------------------------------ */
+    PyOS_snprintf(format, sizeof(format), "%s:%s", cond_optional ? "|OO" : "O|O", name);
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, format, kwlist, &cond, &msg)) {
+        return -1;
+    }
+
+    int unconditional = cond == NULL;
+    if (!unconditional) {
+        int truth = PyObject_IsTrue(cond);
+        if (truth < 0) {
+            /* Propagate error from PyObject_IsTrue (e.g. __bool__ raised). */
+            return -1;
+        }
+        if (truth != violation_when_true) {
+            return 0;
+        }
+    }
+
+    int has_msg = msg != NULL && !Py_IsNone(msg);
+    char exc_message[96], policy[64];
+    PyOS_snprintf(policy, sizeof(policy), "ANOTA_EXECUTION.%s", name);
+    if (unconditional) {
+        PyOS_snprintf(exc_message, sizeof(exc_message),
+                      "ANOTA_EXECUTION.%s reached (unconditional)", name);
+    }
+    else {
+        PyOS_snprintf(exc_message, sizeof(exc_message), "ANOTA_EXECUTION.%s condition %s",
+                      name, violation_when_true ? "is true" : "failed");
+    }
+    char msg_text[512];
+    char human[768];
+    char detail[64];
+    if (has_msg) {
+        _PyAnotaReport_DescribeSelector(msg, msg_text, sizeof(msg_text));
+    }
+    if (unconditional) {
+        PyOS_snprintf(detail, sizeof(detail), "%s reached (unconditional)", name);
+    }
+    else {
+        PyOS_snprintf(detail, sizeof(detail), "%s condition %s", name,
+                      violation_when_true ? "is true" : "is false");
+    }
+    PyOS_snprintf(human, sizeof(human), "%s%s%s", detail,
+                  has_msg ? ": " : "", has_msg ? msg_text : "");
+    _PyAnotaReport report = {
+        .kind = ANOTA_KIND_EXECUTION,
+        .op = name,
+        .target = has_msg ? msg_text : NULL,
+        .detail = detail,
+        .policy = policy,
+        .message = human,
+        .exc_message = exc_message,
+        .exc_value = has_msg ? msg : NULL,
+    };
+    return _PyAnotaReport_Violation(&report);
+}
 
 static PyObject *
 anota_exec_block(AnotaExecutionObject *self, PyObject *args, PyObject *kwargs)
 {
-    static char *kwlist[] = {"cond", "msg", NULL};
-    PyObject *cond;
-    PyObject *msg = NULL;
-
-    if (!PyArg_ParseTupleAndKeywords(args, kwargs,
-                                     "O|O:BLOCK", kwlist,
-                                     &cond, &msg)) {
+    int has_cond = PyTuple_GET_SIZE(args) > 0 ||
+                   (kwargs != NULL && PyDict_GetItemString(kwargs, "cond") != NULL);
+    int legacy = _PyAnotaReport_Compat();
+    if (legacy && has_cond && PyErr_WarnEx(
+            PyExc_DeprecationWarning,
+            "ANOTA_COMPAT=1: ANOTA_EXECUTION.BLOCK(cond) uses the legacy polarity "
+            "(violation when cond is false); use ANOTA_EXECUTION.REQUIRE(cond) for "
+            "that meaning. ANOTA_COMPAT will be removed in the next release.", 1) < 0) {
         return NULL;
     }
-
-    int truth = PyObject_IsTrue(cond);
-    if (truth < 0) {
-        /* Propagate error from PyObject_IsTrue (e.g. __bool__ raised). */
+    if (anota_exec_check(args, kwargs, "BLOCK", !legacy, 1) < 0) {
         return NULL;
     }
+    Py_RETURN_NONE;
+}
 
-    if (truth) {
-        Py_RETURN_NONE;
+static PyObject *
+anota_exec_require(AnotaExecutionObject *self, PyObject *args, PyObject *kwargs)
+{
+    if (anota_exec_check(args, kwargs, "REQUIRE", 0, 0) < 0) {
+        return NULL;
     }
-
-    /* Condition is false: raise. Use custom msg if provided. */
-    if (msg && !Py_IsNone(msg)) {
-        PyErr_SetObject(PyExc_RuntimeError, msg);
-    }
-    else {
-        PyErr_SetString(PyExc_RuntimeError,
-                        "ANOTA_EXECUTION.BLOCK condition failed");
-    }
-    return NULL;
+    Py_RETURN_NONE;
 }
 
 static PyMethodDef anota_exec_methods[] = {
-    {"BLOCK", (PyCFunction)anota_exec_block, METH_VARARGS | METH_KEYWORDS,
+    {"BLOCK", (PyCFunction)(void(*)(void))anota_exec_block, METH_VARARGS | METH_KEYWORDS,
      PyDoc_STR("BLOCK(cond, msg=None)\n"
-               "Raise RuntimeError if cond is falsey; return None otherwise.\n"
+               "Report a violation if cond is truthy (the paper's semantics);\n"
+               "return None otherwise. BLOCK() without a condition always\n"
+               "reports: the region must not be reached. The response follows\n"
+               "ANOTA_ON_VIOLATION[_EXECUTION]: log (return None), raise\n"
+               "(AnotaViolation) or abort. ANOTA_COMPAT=1 (deprecated) gives\n"
+               "BLOCK(cond) the meaning of REQUIRE.\n"
                "\n"
                "Example:\n"
                "    ANOTA_EXECUTION.BLOCK(user.type != 'admin')\n")},
+    {"REQUIRE", (PyCFunction)(void(*)(void))anota_exec_require, METH_VARARGS | METH_KEYWORDS,
+     PyDoc_STR("REQUIRE(cond, msg=None)\n"
+               "Report a violation if cond is falsy (the inverse of BLOCK);\n"
+               "return None otherwise.\n"
+               "\n"
+               "Example:\n"
+               "    ANOTA_EXECUTION.REQUIRE(user.type == 'admin')\n")},
     {NULL, NULL}
 };
 

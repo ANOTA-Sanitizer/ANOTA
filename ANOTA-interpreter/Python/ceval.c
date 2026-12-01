@@ -995,6 +995,9 @@ match_class_attr(PyThreadState *tstate, PyObject *subject, PyObject *type,
     if (attr == NULL && _PyErr_ExceptionMatches(tstate, PyExc_AttributeError)) {
         _PyErr_Clear(tstate);
     }
+    if (attr != NULL && _PyAnotaTaint_InstalledOrigins != 0) {
+        _PyAnotaTaint_PropagateAttrRef(subject, name, &attr);
+    }
     return attr;
 }
 
@@ -1576,6 +1579,80 @@ eval_frame_handle_pending(PyThreadState *tstate)
 #endif
 
 
+static inline int
+anota_check_deref(PyThreadState *tstate, PyFrameObject *f, PyObject *cell,
+                  int oparg, int mode)
+{
+    if (!_PyAnota_WatchActive) {
+        return 0;
+    }
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_SLOTS) &&
+        _PyAnota_WatchCheckSlot(f, 1, oparg, mode) < 0) {
+        return -1;
+    }
+    return _PyAnota_WatchCheckCellSlot(cell, mode, (PyObject *)f->f_code, oparg);
+}
+
+static inline PyObject *
+anota_call_result(PyThreadState *tstate, PyObject *res)
+{
+    if (res != NULL && _PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+        _PyAnota_WatchCheckResult(res) < 0) {
+        Py_DECREF(res);
+        return NULL;
+    }
+    return res;
+}
+
+#define anota_iter_checks_items(it) _PyAnota_IterChecksItems(it)
+
+static int
+anota_check_arg_slots(PyFrameObject *f, PyCodeObject *co)
+{
+    Py_ssize_t total = co->co_argcount + co->co_kwonlyargcount;
+    Py_ssize_t ncells = PyTuple_GET_SIZE(co->co_cellvars);
+    if (co->co_flags & CO_VARARGS) total++;
+    if (co->co_flags & CO_VARKEYWORDS) total++;
+    for (Py_ssize_t i = 0; i < total; i++) {
+        int deref = 0;
+        Py_ssize_t index = i;
+        for (Py_ssize_t j = 0; co->co_cell2arg != NULL && j < ncells; j++) {
+            if (co->co_cell2arg[j] == i) {
+                deref = 1;
+                index = j;
+                break;
+            }
+        }
+        if (_PyAnota_WatchCheckSlot(f, deref, (int)index, _PyAnota_WATCH_W) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+anota_check_global_read(PyThreadState *tstate, PyObject *globals,
+                        PyObject *builtins, PyObject *name, PyObject *v)
+{
+    int from_globals = 1, from_builtins = 1;
+    if (PyUnicode_CheckExact(name) && _PyAnota_DictExactStrKeys(globals)) {
+        Py_hash_t hash = PyObject_Hash(name);
+        if (hash == -1) {
+            return -1;
+        }
+        from_globals = _PyDict_GetItem_KnownHash(globals, name, hash) == v;
+        if (!from_globals && _PyErr_Occurred(tstate)) {
+            return -1;
+        }
+        from_builtins = !from_globals;
+    }
+    if ((from_globals && _PyAnota_CheckReadItem(tstate, globals, name) < 0) ||
+        (from_builtins && _PyAnota_CheckReadItem(tstate, builtins, name) < 0)) {
+        return -1;
+    }
+    return _PyAnota_CheckReadObject(tstate, v);
+}
+
 PyObject* _Py_HOT_FUNCTION
 _PyEval_EvalFrameDefault(PyThreadState *tstate, PyFrameObject *f, int throwflag)
 {
@@ -1867,7 +1944,10 @@ main_loop:
                 goto error;
             }
             Py_INCREF(value);
-            if (_PyAnota_CheckReadObject(tstate, value) < 0) {
+            if (_PyAnota_WatchActive &&
+                ((_PyAnota_WATCH_ON(_PyAnota_WATCH_SLOTS) &&
+                  _PyAnota_WatchCheckSlot(f, 0, oparg, _PyAnota_WATCH_R) < 0) ||
+                 _PyAnota_CheckReadObject(tstate, value) < 0)) {
                 Py_DECREF(value);
                 goto error;
             }
@@ -1878,6 +1958,16 @@ main_loop:
         case TARGET(LOAD_CONST): {
             PREDICTED(LOAD_CONST);
             PyObject *value = GETITEM(consts, oparg);
+#ifdef ANOTA_COPY_CONSTS
+            if (value != Py_None && !PyBool_Check(value)) {
+                value = _PyAnotaTaint_ConstCopy(value, _Py_OPCODE(*next_instr));
+                if (value == NULL) {
+                    goto error;
+                }
+                PUSH(value);
+                DISPATCH();
+            }
+#endif
             Py_INCREF(value);
             PUSH(value);
             DISPATCH();
@@ -1886,6 +1976,11 @@ main_loop:
         case TARGET(STORE_FAST): {
             PREDICTED(STORE_FAST);
             PyObject *value = POP();
+            if (_PyAnota_WATCH_ON(_PyAnota_WATCH_SLOTS) &&
+                _PyAnota_WatchCheckSlot(f, 0, oparg, _PyAnota_WATCH_W) < 0) {
+                Py_DECREF(value);
+                goto error;
+            }
             SETLOCAL(oparg, value);
             DISPATCH();
         }
@@ -1947,6 +2042,9 @@ main_loop:
         case TARGET(UNARY_POSITIVE): {
             PyObject *value = TOP();
             PyObject *res = PyNumber_Positive(value);
+            if (res != NULL) {
+                _PyAnotaTaint_PropagateRef(value, &res);
+            }
             Py_DECREF(value);
             SET_TOP(res);
             if (res == NULL)
@@ -1957,6 +2055,9 @@ main_loop:
         case TARGET(UNARY_NEGATIVE): {
             PyObject *value = TOP();
             PyObject *res = PyNumber_Negative(value);
+            if (res != NULL) {
+                _PyAnotaTaint_PropagateRef(value, &res);
+            }
             Py_DECREF(value);
             SET_TOP(res);
             if (res == NULL)
@@ -1985,6 +2086,9 @@ main_loop:
         case TARGET(UNARY_INVERT): {
             PyObject *value = TOP();
             PyObject *res = PyNumber_Invert(value);
+            if (res != NULL) {
+                _PyAnotaTaint_PropagateRef(value, &res);
+            }
             Py_DECREF(value);
             SET_TOP(res);
             if (res == NULL)
@@ -1996,12 +2100,17 @@ main_loop:
             PyObject *exp = POP();
             PyObject *base = TOP();
             PyObject *res = PyNumber_Power(base, exp, Py_None);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(base);
+                Py_DECREF(exp);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(base, exp, &res);
+            SET_TOP(res);
             Py_DECREF(base);
             Py_DECREF(exp);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(base, exp, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2009,12 +2118,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_Multiply(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2022,12 +2136,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_MatrixMultiply(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2035,12 +2154,17 @@ main_loop:
             PyObject *divisor = POP();
             PyObject *dividend = TOP();
             PyObject *quotient = PyNumber_TrueDivide(dividend, divisor);
+            SET_TOP(quotient);
+            if (quotient == NULL) {
+                Py_DECREF(dividend);
+                Py_DECREF(divisor);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(dividend, divisor, &quotient);
+            SET_TOP(quotient);
             Py_DECREF(dividend);
             Py_DECREF(divisor);
-            SET_TOP(quotient);
-            if (quotient == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(dividend, divisor, quotient);
+            if (quotient == NULL) goto error;
             DISPATCH();
         }
 
@@ -2048,12 +2172,17 @@ main_loop:
             PyObject *divisor = POP();
             PyObject *dividend = TOP();
             PyObject *quotient = PyNumber_FloorDivide(dividend, divisor);
+            SET_TOP(quotient);
+            if (quotient == NULL) {
+                Py_DECREF(dividend);
+                Py_DECREF(divisor);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(dividend, divisor, &quotient);
+            SET_TOP(quotient);
             Py_DECREF(dividend);
             Py_DECREF(divisor);
-            SET_TOP(quotient);
-            if (quotient == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(dividend, divisor, quotient);
+            if (quotient == NULL) goto error;
             DISPATCH();
         }
 
@@ -2069,12 +2198,17 @@ main_loop:
             } else {
               res = PyNumber_Remainder(dividend, divisor);
             }
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(divisor);
+                Py_DECREF(dividend);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(dividend, divisor, &res);
+            SET_TOP(res);
             Py_DECREF(divisor);
             Py_DECREF(dividend);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(dividend, divisor, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2082,6 +2216,8 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *sum;
+            Py_INCREF(left);
+            Py_INCREF(right);
             /* NOTE(vstinner): Please don't try to micro-optimize int+int on
                CPython using bytecode, it is simply worthless.
                See http://bugs.python.org/issue21955 and
@@ -2097,11 +2233,19 @@ main_loop:
                 sum = PyNumber_Add(left, right);
                 Py_DECREF(left);
             }
-            Py_DECREF(right);
             SET_TOP(sum);
-            if (sum == NULL)
+            if (sum == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                Py_DECREF(right);
                 goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, sum);
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &sum);
+            SET_TOP(sum);
+            Py_DECREF(left);
+            Py_DECREF(right);
+            Py_DECREF(right);
+            if (sum == NULL) goto error;
             DISPATCH();
         }
 
@@ -2109,29 +2253,35 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *diff = PyNumber_Subtract(left, right);
+            SET_TOP(diff);
+            if (diff == NULL) {
+                Py_DECREF(right);
+                Py_DECREF(left);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &diff);
+            SET_TOP(diff);
             Py_DECREF(right);
             Py_DECREF(left);
-            SET_TOP(diff);
-            if (diff == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, diff);
+            if (diff == NULL) goto error;
             DISPATCH();
         }
 
         case TARGET(BINARY_SUBSCR): {
             PyObject *sub = POP();
             PyObject *container = TOP();
-            if (_PyAnota_CheckReadMember(tstate, container, sub) < 0) {
+            PyObject *res = PyObject_GetItem(container, sub);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(container);
                 Py_DECREF(sub);
                 goto error;
             }
-            PyObject *res = PyObject_GetItem(container, sub);
+            _PyAnotaTaint_PropagateSubscrRef(container, sub, &res);
+            SET_TOP(res);
             Py_DECREF(container);
             Py_DECREF(sub);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(container, sub, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2139,12 +2289,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_Lshift(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2152,12 +2307,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_Rshift(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2165,12 +2325,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_And(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2178,12 +2343,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_Xor(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2191,12 +2361,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_Or(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2204,6 +2379,10 @@ main_loop:
             PyObject *v = POP();
             PyObject *list = PEEK(oparg);
             int err;
+            if (_PyAnota_CheckWriteObject(tstate, list) < 0) {
+                Py_DECREF(v);
+                goto error;
+            }
             err = PyList_Append(list, v);
             Py_DECREF(v);
             if (err != 0)
@@ -2216,6 +2395,10 @@ main_loop:
             PyObject *v = POP();
             PyObject *set = PEEK(oparg);
             int err;
+            if (_PyAnota_CheckWriteObject(tstate, set) < 0) {
+                Py_DECREF(v);
+                goto error;
+            }
             err = PySet_Add(set, v);
             Py_DECREF(v);
             if (err != 0)
@@ -2228,25 +2411,40 @@ main_loop:
             PyObject *exp = POP();
             PyObject *base = TOP();
             PyObject *res = PyNumber_InPlacePower(base, exp, Py_None);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(base);
+                Py_DECREF(exp);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(base, exp, &res);
+            SET_TOP(res);
             Py_DECREF(base);
             Py_DECREF(exp);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(base, exp, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
         case TARGET(INPLACE_MULTIPLY): {
             PyObject *right = POP();
             PyObject *left = TOP();
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PrepareInplace(left, right) < 0) {
+                Py_DECREF(right);
+                goto error;
+            }
             PyObject *res = PyNumber_InPlaceMultiply(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2254,12 +2452,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_InPlaceMatrixMultiply(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2267,12 +2470,17 @@ main_loop:
             PyObject *divisor = POP();
             PyObject *dividend = TOP();
             PyObject *quotient = PyNumber_InPlaceTrueDivide(dividend, divisor);
+            SET_TOP(quotient);
+            if (quotient == NULL) {
+                Py_DECREF(dividend);
+                Py_DECREF(divisor);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(dividend, divisor, &quotient);
+            SET_TOP(quotient);
             Py_DECREF(dividend);
             Py_DECREF(divisor);
-            SET_TOP(quotient);
-            if (quotient == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(dividend, divisor, quotient);
+            if (quotient == NULL) goto error;
             DISPATCH();
         }
 
@@ -2280,12 +2488,17 @@ main_loop:
             PyObject *divisor = POP();
             PyObject *dividend = TOP();
             PyObject *quotient = PyNumber_InPlaceFloorDivide(dividend, divisor);
+            SET_TOP(quotient);
+            if (quotient == NULL) {
+                Py_DECREF(dividend);
+                Py_DECREF(divisor);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(dividend, divisor, &quotient);
+            SET_TOP(quotient);
             Py_DECREF(dividend);
             Py_DECREF(divisor);
-            SET_TOP(quotient);
-            if (quotient == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(dividend, divisor, quotient);
+            if (quotient == NULL) goto error;
             DISPATCH();
         }
 
@@ -2293,12 +2506,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *mod = PyNumber_InPlaceRemainder(left, right);
+            SET_TOP(mod);
+            if (mod == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &mod);
+            SET_TOP(mod);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(mod);
-            if (mod == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, mod);
+            if (mod == NULL) goto error;
             DISPATCH();
         }
 
@@ -2306,6 +2524,13 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *sum;
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PrepareInplace(left, right) < 0) {
+                Py_DECREF(right);
+                goto error;
+            }
+            Py_INCREF(left);
+            Py_INCREF(right);
             if (PyUnicode_CheckExact(left) && PyUnicode_CheckExact(right)) {
                 sum = unicode_concatenate(tstate, left, right, f, next_instr);
                 /* unicode_concatenate consumed the ref to left */
@@ -2314,24 +2539,42 @@ main_loop:
                 sum = PyNumber_InPlaceAdd(left, right);
                 Py_DECREF(left);
             }
-            Py_DECREF(right);
             SET_TOP(sum);
-            if (sum == NULL)
+            if (sum == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                Py_DECREF(right);
                 goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, sum);
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &sum);
+            SET_TOP(sum);
+            Py_DECREF(left);
+            Py_DECREF(right);
+            Py_DECREF(right);
+            if (sum == NULL) goto error;
             DISPATCH();
         }
 
         case TARGET(INPLACE_SUBTRACT): {
             PyObject *right = POP();
             PyObject *left = TOP();
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PrepareInplace(left, right) < 0) {
+                Py_DECREF(right);
+                goto error;
+            }
             PyObject *diff = PyNumber_InPlaceSubtract(left, right);
+            SET_TOP(diff);
+            if (diff == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &diff);
+            SET_TOP(diff);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(diff);
-            if (diff == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, diff);
+            if (diff == NULL) goto error;
             DISPATCH();
         }
 
@@ -2339,12 +2582,17 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_InPlaceLshift(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2352,51 +2600,86 @@ main_loop:
             PyObject *right = POP();
             PyObject *left = TOP();
             PyObject *res = PyNumber_InPlaceRshift(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
         case TARGET(INPLACE_AND): {
             PyObject *right = POP();
             PyObject *left = TOP();
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PrepareInplace(left, right) < 0) {
+                Py_DECREF(right);
+                goto error;
+            }
             PyObject *res = PyNumber_InPlaceAnd(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
         case TARGET(INPLACE_XOR): {
             PyObject *right = POP();
             PyObject *left = TOP();
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PrepareInplace(left, right) < 0) {
+                Py_DECREF(right);
+                goto error;
+            }
             PyObject *res = PyNumber_InPlaceXor(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
         case TARGET(INPLACE_OR): {
             PyObject *right = POP();
             PyObject *left = TOP();
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PrepareInplace(left, right) < 0) {
+                Py_DECREF(right);
+                goto error;
+            }
             PyObject *res = PyNumber_InPlaceOr(left, right);
+            SET_TOP(res);
+            if (res == NULL) {
+                Py_DECREF(left);
+                Py_DECREF(right);
+                goto error;
+            }
+            _PyAnotaTaint_PropagateBinaryRef(left, right, &res);
+            SET_TOP(res);
             Py_DECREF(left);
             Py_DECREF(right);
-            SET_TOP(res);
-            if (res == NULL)
-                goto error;
-            _PyAnotaTaint_PropagateBinary(left, right, res);
+            if (res == NULL) goto error;
             DISPATCH();
         }
 
@@ -2405,12 +2688,13 @@ main_loop:
             PyObject *container = SECOND();
             PyObject *v = THIRD();
             int err;
-            if (_PyAnota_CheckWriteMember(tstate, container, sub) < 0) {
-                goto error;
-            }
             STACK_SHRINK(3);
+            err = _PyAnotaTaint_InstalledOrigins != 0 ?
+                  _PyAnotaTaint_PropagateStore(container, sub, v) : 0;
             /* container[sub] = v */
-            err = PyObject_SetItem(container, sub, v);
+            if (err == 0) {
+                err = PyObject_SetItem(container, sub, v);
+            }
             Py_DECREF(v);
             Py_DECREF(container);
             Py_DECREF(sub);
@@ -2662,6 +2946,12 @@ main_loop:
                 DISPATCH();
             }
             assert (gen_status == PYGEN_NEXT);
+            if (_PyAnotaTaint_InstalledOrigins != 0) {
+                _PyAnotaTaint_PropagateElementRef(receiver, &retval);
+                if (retval == NULL) {
+                    goto error;
+                }
+            }
             /* receiver remains on stack, retval is value to be yielded */
             /* and repeat... */
             assert(f->f_lasti > 0);
@@ -2807,6 +3097,10 @@ main_loop:
                 Py_DECREF(v);
                 goto error;
             }
+            if (_PyAnota_CheckWriteItem(tstate, ns, name) < 0) {
+                Py_DECREF(v);
+                goto error;
+            }
             if (PyDict_CheckExact(ns))
                 err = PyDict_SetItem(ns, name, v);
             else
@@ -2826,6 +3120,9 @@ main_loop:
                               "no locals when deleting %R", name);
                 goto error;
             }
+            if (_PyAnota_CheckWriteItem(tstate, ns, name) < 0) {
+                goto error;
+            }
             err = PyObject_DelItem(ns, name);
             if (err != 0) {
                 format_exc_check_arg(tstate, PyExc_NameError,
@@ -2839,6 +3136,19 @@ main_loop:
         case TARGET(UNPACK_SEQUENCE): {
             PREDICTED(UNPACK_SEQUENCE);
             PyObject *seq = POP(), *item, **items;
+            Py_ssize_t n_unpacked = oparg;
+            if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+                (PyTuple_CheckExact(seq) || PyList_CheckExact(seq)) &&
+                Py_SIZE(seq) == oparg) {
+                PyObject **src = PyTuple_CheckExact(seq)
+                    ? ((PyTupleObject *)seq)->ob_item : ((PyListObject *)seq)->ob_item;
+                int bad = _PyAnota_CheckPositions(seq, 0, oparg, 0) < 0;
+                (void)src;
+                if (bad) {
+                    Py_DECREF(seq);
+                    goto error;
+                }
+            }
             if (PyTuple_CheckExact(seq) &&
                 PyTuple_GET_SIZE(seq) == oparg) {
                 items = ((PyTupleObject *)seq)->ob_item;
@@ -2863,6 +3173,12 @@ main_loop:
                 Py_DECREF(seq);
                 goto error;
             }
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PropagateElements(seq, stack_pointer - n_unpacked,
+                                                n_unpacked) < 0) {
+                Py_DECREF(seq);
+                goto error;
+            }
             Py_DECREF(seq);
             DISPATCH();
         }
@@ -2878,6 +3194,12 @@ main_loop:
                 Py_DECREF(seq);
                 goto error;
             }
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PropagateElements(seq, stack_pointer - totalargs,
+                                                totalargs) < 0) {
+                Py_DECREF(seq);
+                goto error;
+            }
             Py_DECREF(seq);
             DISPATCH();
         }
@@ -2887,7 +3209,7 @@ main_loop:
             PyObject *owner = TOP();
             PyObject *v = SECOND();
             int err;
-            if (_PyAnota_CheckWriteMember(tstate, owner, name) < 0) {
+            if (_PyAnota_CheckWriteAttr(tstate, owner, name) < 0) {
                 goto error;
             }
             STACK_SHRINK(2);
@@ -2903,6 +3225,10 @@ main_loop:
             PyObject *name = GETITEM(names, oparg);
             PyObject *owner = POP();
             int err;
+            if (_PyAnota_CheckWriteAttr(tstate, owner, name) < 0) {
+                Py_DECREF(owner);
+                goto error;
+            }
             err = PyObject_SetAttr(owner, name, (PyObject *)NULL);
             Py_DECREF(owner);
             if (err != 0)
@@ -2914,6 +3240,10 @@ main_loop:
             PyObject *name = GETITEM(names, oparg);
             PyObject *v = POP();
             int err;
+            if (_PyAnota_CheckWriteItem(tstate, f->f_globals, name) < 0) {
+                Py_DECREF(v);
+                goto error;
+            }
             err = PyDict_SetItem(f->f_globals, name, v);
             Py_DECREF(v);
             if (err != 0)
@@ -2924,6 +3254,9 @@ main_loop:
         case TARGET(DELETE_GLOBAL): {
             PyObject *name = GETITEM(names, oparg);
             int err;
+            if (_PyAnota_CheckWriteItem(tstate, f->f_globals, name) < 0) {
+                goto error;
+            }
             err = PyDict_DelItem(f->f_globals, name);
             if (err != 0) {
                 if (_PyErr_ExceptionMatches(tstate, PyExc_KeyError)) {
@@ -3022,6 +3355,12 @@ main_loop:
                         OPCACHE_STAT_GLOBAL_HIT();
                         assert(ptr != NULL);
                         Py_INCREF(ptr);
+                        if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+                            anota_check_global_read(tstate, f->f_globals, f->f_builtins,
+                                                    GETITEM(names, oparg), ptr) < 0) {
+                            Py_DECREF(ptr);
+                            goto error;
+                        }
                         PUSH(ptr);
                         DISPATCH();
                     }
@@ -3060,6 +3399,12 @@ main_loop:
                 }
 
                 Py_INCREF(v);
+                if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+                    anota_check_global_read(tstate, f->f_globals, f->f_builtins,
+                                            name, v) < 0) {
+                    Py_DECREF(v);
+                    goto error;
+                }
             }
             else {
                 /* Slow-path if globals or builtins is not a dict */
@@ -3085,10 +3430,6 @@ main_loop:
                     }
                 }
             }
-            if (_PyAnota_CheckReadObject(tstate, v) < 0) {
-                Py_DECREF(v);
-                goto error;
-            }
             PUSH(v);
             DISPATCH();
         }
@@ -3096,6 +3437,10 @@ main_loop:
         case TARGET(DELETE_FAST): {
             PyObject *v = GETLOCAL(oparg);
             if (v != NULL) {
+                if (_PyAnota_WATCH_ON(_PyAnota_WATCH_SLOTS) &&
+                    _PyAnota_WatchCheckSlot(f, 0, oparg, _PyAnota_WATCH_W) < 0) {
+                    goto error;
+                }
                 SETLOCAL(oparg, NULL);
                 DISPATCH();
             }
@@ -3111,6 +3456,9 @@ main_loop:
             PyObject *cell = freevars[oparg];
             PyObject *oldobj = PyCell_GET(cell);
             if (oldobj != NULL) {
+                if (anota_check_deref(tstate, f, cell, oparg, _PyAnota_WATCH_W) < 0) {
+                    goto error;
+                }
                 PyCell_SET(cell, NULL);
                 Py_DECREF(oldobj);
                 DISPATCH();
@@ -3160,6 +3508,14 @@ main_loop:
                     goto error;
                 }
                 Py_INCREF(value);
+                if (anota_check_deref(tstate, f, cell, oparg, _PyAnota_WATCH_R) < 0) {
+                    Py_DECREF(value);
+                    goto error;
+                }
+            }
+            if (_PyAnota_CheckReadObject(tstate, value) < 0) {
+                Py_DECREF(value);
+                goto error;
             }
             PUSH(value);
             DISPATCH();
@@ -3173,7 +3529,8 @@ main_loop:
                 goto error;
             }
             Py_INCREF(value);
-            if (_PyAnota_CheckReadObject(tstate, value) < 0) {
+            if (anota_check_deref(tstate, f, cell, oparg, _PyAnota_WATCH_R) < 0 ||
+                _PyAnota_CheckReadObject(tstate, value) < 0) {
                 Py_DECREF(value);
                 goto error;
             }
@@ -3185,6 +3542,10 @@ main_loop:
             PyObject *v = POP();
             PyObject *cell = freevars[oparg];
             PyObject *oldobj = PyCell_GET(cell);
+            if (anota_check_deref(tstate, f, cell, oparg, _PyAnota_WATCH_W) < 0) {
+                Py_DECREF(v);
+                goto error;
+            }
             PyCell_SET(cell, v);
             Py_XDECREF(oldobj);
             DISPATCH();
@@ -3235,6 +3596,9 @@ main_loop:
         case TARGET(LIST_TO_TUPLE): {
             PyObject *list = POP();
             PyObject *tuple = PyList_AsTuple(list);
+            if (tuple != NULL && _PyAnotaTaint_InstalledOrigins != 0 && _PyAnotaTaint_PropagateOwnLabel(list, tuple) < 0) {
+                Py_CLEAR(tuple);
+            }
             Py_DECREF(list);
             if (tuple == NULL) {
                 goto error;
@@ -3246,6 +3610,10 @@ main_loop:
         case TARGET(LIST_EXTEND): {
             PyObject *iterable = POP();
             PyObject *list = PEEK(oparg);
+            if (_PyAnota_CheckWriteObject(tstate, list) < 0) {
+                Py_DECREF(iterable);
+                goto error;
+            }
             PyObject *none_val = _PyList_Extend((PyListObject *)list, iterable);
             if (none_val == NULL) {
                 if (_PyErr_ExceptionMatches(tstate, PyExc_TypeError) &&
@@ -3260,6 +3628,10 @@ main_loop:
                 goto error;
             }
             Py_DECREF(none_val);
+            if (_PyAnotaTaint_InstalledOrigins != 0 && _PyAnotaTaint_PropagateOwnLabel(iterable, list) < 0) {
+                Py_DECREF(iterable);
+                goto error;
+            }
             Py_DECREF(iterable);
             DISPATCH();
         }
@@ -3267,7 +3639,14 @@ main_loop:
         case TARGET(SET_UPDATE): {
             PyObject *iterable = POP();
             PyObject *set = PEEK(oparg);
+            if (_PyAnota_CheckWriteObject(tstate, set) < 0) {
+                Py_DECREF(iterable);
+                goto error;
+            }
             int err = _PySet_Update(set, iterable);
+            if (err == 0 && _PyAnotaTaint_InstalledOrigins != 0 && _PyAnotaTaint_PropagateOwnLabel(iterable, set) < 0) {
+                err = -1;
+            }
             Py_DECREF(iterable);
             if (err < 0) {
                 goto error;
@@ -3415,12 +3794,20 @@ main_loop:
         case TARGET(DICT_UPDATE): {
             PyObject *update = POP();
             PyObject *dict = PEEK(oparg);
+            if (_PyAnota_CheckWriteObject(tstate, dict) < 0) {
+                Py_DECREF(update);
+                goto error;
+            }
             if (PyDict_Update(dict, update) < 0) {
                 if (_PyErr_ExceptionMatches(tstate, PyExc_AttributeError)) {
                     _PyErr_Format(tstate, PyExc_TypeError,
                                     "'%.200s' object is not a mapping",
                                     Py_TYPE(update)->tp_name);
                 }
+                Py_DECREF(update);
+                goto error;
+            }
+            if (_PyAnotaTaint_InstalledOrigins != 0 && _PyAnotaTaint_PropagateOwnLabel(update, dict) < 0) {
                 Py_DECREF(update);
                 goto error;
             }
@@ -3431,9 +3818,17 @@ main_loop:
         case TARGET(DICT_MERGE): {
             PyObject *update = POP();
             PyObject *dict = PEEK(oparg);
+            if (_PyAnota_CheckWriteObject(tstate, dict) < 0) {
+                Py_DECREF(update);
+                goto error;
+            }
 
             if (_PyDict_MergeEx(dict, update, 2) < 0) {
                 format_kwargs_error(tstate, PEEK(2 + oparg), update);
+                Py_DECREF(update);
+                goto error;
+            }
+            if (_PyAnotaTaint_InstalledOrigins != 0 && _PyAnotaTaint_PropagateOwnLabel(update, dict) < 0) {
                 Py_DECREF(update);
                 goto error;
             }
@@ -3450,6 +3845,11 @@ main_loop:
             STACK_SHRINK(2);
             map = PEEK(oparg);                      /* dict */
             assert(PyDict_CheckExact(map));
+            if (_PyAnota_CheckWriteItem(tstate, map, key) < 0) {
+                Py_DECREF(value);
+                Py_DECREF(key);
+                goto error;
+            }
             err = PyDict_SetItem(map, key, value);  /* map[key] = value */
             Py_DECREF(value);
             Py_DECREF(key);
@@ -3462,8 +3862,13 @@ main_loop:
         case TARGET(LOAD_ATTR): {
             PyObject *name = GETITEM(names, oparg);
             PyObject *owner = TOP();
-            if (_PyAnota_CheckReadMember(tstate, owner, name) < 0) {
-                goto error;
+            if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+                PyObject *res = PyObject_GetAttr(owner, name);
+                Py_DECREF(owner);
+                SET_TOP(res);
+                if (res == NULL)
+                    goto error;
+                DISPATCH();
             }
 
             PyTypeObject *type = Py_TYPE(owner);
@@ -3493,6 +3898,12 @@ main_loop:
                             res = *(PyObject **)addr;
                             if (res != NULL) {
                                 Py_INCREF(res);
+                                if (_PyAnotaTaint_InstalledOrigins != 0) {
+                                    _PyAnotaTaint_PropagateAttrRef(owner, name, &res);
+                                    if (res == NULL) {
+                                        goto error;
+                                    }
+                                }
                                 SET_TOP(res);
                                 Py_DECREF(owner);
                                 DISPATCH();
@@ -3588,6 +3999,12 @@ main_loop:
                                 res = *(PyObject **)addr;
                                 if (res != NULL) {
                                     Py_INCREF(res);
+                                    if (_PyAnotaTaint_InstalledOrigins != 0) {
+                                        _PyAnotaTaint_PropagateAttrRef(owner, name, &res);
+                                        if (res == NULL) {
+                                            goto error;
+                                        }
+                                    }
                                     Py_DECREF(owner);
                                     SET_TOP(res);
 
@@ -3649,6 +4066,9 @@ main_loop:
 
             // Slow path.
             res = PyObject_GetAttr(owner, name);
+            if (res != NULL && _PyAnotaTaint_InstalledOrigins != 0) {
+                _PyAnotaTaint_PropagateAttrRef(owner, name, &res);
+            }
             Py_DECREF(owner);
             SET_TOP(res);
             if (res == NULL)
@@ -3973,6 +4393,11 @@ main_loop:
             if (values_or_none == NULL) {
                 goto error;
             }
+            if (!Py_IsNone(values_or_none) && _PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PropagateMatchKeys(subject, keys, values_or_none) < 0) {
+                Py_DECREF(values_or_none);
+                goto error;
+            }
             PUSH(values_or_none);
             if (Py_IsNone(values_or_none)) {
                 Py_INCREF(Py_False);
@@ -4006,6 +4431,11 @@ main_loop:
                     goto error;
                 }
             }
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PropagateOwnLabel(subject, rest) < 0) {
+                Py_DECREF(rest);
+                goto error;
+            }
             Py_DECREF(keys);
             SET_TOP(rest);
             DISPATCH();
@@ -4015,6 +4445,9 @@ main_loop:
             /* before: [obj]; after [getiter(obj)] */
             PyObject *iterable = TOP();
             PyObject *iter = PyObject_GetIter(iterable);
+            if (_PyAnotaTaint_InstalledOrigins != 0) {
+                _PyAnotaTaint_PropagateElementRef(iterable, &iter);
+            }
             Py_DECREF(iterable);
             SET_TOP(iter);
             if (iter == NULL)
@@ -4044,6 +4477,9 @@ main_loop:
             else if (!PyGen_CheckExact(iterable)) {
                 /* `iterable` is not a generator. */
                 iter = PyObject_GetIter(iterable);
+                if (_PyAnotaTaint_InstalledOrigins != 0) {
+                    _PyAnotaTaint_PropagateElementRef(iterable, &iter);
+                }
                 Py_DECREF(iterable);
                 SET_TOP(iter);
                 if (iter == NULL)
@@ -4059,6 +4495,17 @@ main_loop:
             PyObject *iter = TOP();
             PyObject *next = (*Py_TYPE(iter)->tp_iternext)(iter);
             if (next != NULL) {
+                if (_PyAnota_WatchActive && !anota_iter_checks_items(iter) &&
+                    _PyAnota_CheckReadObject(tstate, next) < 0) {
+                    Py_DECREF(next);
+                    goto error;
+                }
+                if (_PyAnotaTaint_InstalledOrigins != 0) {
+                    _PyAnotaTaint_PropagateElementRef(iter, &next);
+                    if (next == NULL) {
+                        goto error;
+                    }
+                }
                 PUSH(next);
                 PREDICT(STORE_FAST);
                 PREDICT(UNPACK_SEQUENCE);
@@ -4183,7 +4630,6 @@ main_loop:
             PyObject *name = GETITEM(names, oparg);
             PyObject *obj = TOP();
             PyObject *meth = NULL;
-
             int meth_found = _PyObject_GetMethod(obj, name, &meth);
 
             if (meth == NULL) {
@@ -4258,6 +4704,7 @@ main_loop:
                 stack_pointer = sp;
             }
 
+            res = anota_call_result(tstate, res);
             PUSH(res);
             if (res == NULL)
                 goto error;
@@ -4271,6 +4718,7 @@ main_loop:
             sp = stack_pointer;
             res = call_function(tstate, &trace_info, &sp, oparg, NULL);
             stack_pointer = sp;
+            res = anota_call_result(tstate, res);
             PUSH(res);
             if (res == NULL) {
                 goto error;
@@ -4289,6 +4737,7 @@ main_loop:
             sp = stack_pointer;
             res = call_function(tstate, &trace_info, &sp, oparg, names);
             stack_pointer = sp;
+            res = anota_call_result(tstate, res);
             PUSH(res);
             Py_DECREF(names);
 
@@ -4326,18 +4775,45 @@ main_loop:
                     Py_DECREF(callargs);
                     goto error;
                 }
-                Py_SETREF(callargs, PySequence_Tuple(callargs));
+                PyObject *seq = callargs;
+                callargs = PySequence_Tuple(seq);
+                if (callargs != NULL && _PyAnotaTaint_InstalledOrigins != 0 &&
+                    _PyAnotaTaint_PropagateOwnLabel(seq, callargs) < 0) {
+                    Py_CLEAR(callargs);
+                }
+                Py_DECREF(seq);
                 if (callargs == NULL) {
+                    Py_XDECREF(kwargs);
                     goto error;
                 }
             }
             assert(PyTuple_CheckExact(callargs));
+            if (_PyAnota_WatchActive &&
+                (_PyAnota_CheckPositions(callargs, 0, PyTuple_GET_SIZE(callargs), 0) < 0 ||
+                 (kwargs != NULL && _PyAnota_CheckAllMembers(kwargs, 0) < 0))) {
+                Py_DECREF(callargs);
+                Py_XDECREF(kwargs);
+                goto error;
+            }
+            if (_PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PropagateStarArgs(&callargs) < 0) {
+                Py_DECREF(callargs);
+                Py_XDECREF(kwargs);
+                goto error;
+            }
+            if (kwargs != NULL && _PyAnotaTaint_InstalledOrigins != 0 &&
+                _PyAnotaTaint_PropagateDictValues(kwargs) < 0) {
+                Py_DECREF(callargs);
+                Py_DECREF(kwargs);
+                goto error;
+            }
 
             result = do_call_core(tstate, &trace_info, func, callargs, kwargs);
             Py_DECREF(func);
             Py_DECREF(callargs);
             Py_XDECREF(kwargs);
 
+            result = anota_call_result(tstate, result);
             SET_TOP(result);
             if (result == NULL) {
                 goto error;
@@ -4388,6 +4864,12 @@ main_loop:
             stop = POP();
             start = TOP();
             slice = PySlice_New(start, stop, step);
+            if (slice != NULL && _PyAnotaTaint_InstalledOrigins != 0) {
+                _PyAnotaTaint_PropagateBinaryRef(start, stop, &slice);
+                if (slice != NULL && step != NULL) {
+                    _PyAnotaTaint_PropagateBinaryRef(step, NULL, &slice);
+                }
+            }
             Py_DECREF(start);
             Py_DECREF(stop);
             Py_XDECREF(step);
@@ -4427,6 +4909,7 @@ main_loop:
                without conversion. */
             if (conv_fn != NULL) {
                 result = conv_fn(value);
+                if (result) _PyAnotaTaint_PropagateRef(value, &result);
                 Py_DECREF(value);
                 if (result == NULL) {
                     Py_XDECREF(fmt_spec);
@@ -4446,6 +4929,7 @@ main_loop:
             } else {
                 /* Actually call format(). */
                 result = PyObject_Format(value, fmt_spec);
+                if (result) _PyAnotaTaint_PropagateBinaryRef(value, fmt_spec, &result);
                 Py_DECREF(value);
                 Py_XDECREF(fmt_spec);
                 if (result == NULL) {
@@ -4998,7 +5482,20 @@ _PyEval_MakeFrameVector(PyThreadState *tstate,
             for (; i < defcount; i++) {
                 if (GETLOCAL(m+i) == NULL) {
                     PyObject *def = defs[i];
+                    if (_PyAnota_WatchActive &&
+                        (_PyAnota_CheckIndex(con->fc_defaults, i, 0) < 0 ||
+                         (_PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+                          _PyAnota_WatchCheckObject(def, _PyAnota_WATCH_R) < 0))) {
+                        goto fail;
+                    }
+#ifdef ANOTA_COPY_CONSTS
+                    def = _PyAnotaTaint_DefaultCopy(def);
+                    if (def == NULL) {
+                        goto fail;
+                    }
+#else
                     Py_INCREF(def);
+#endif
                     SETLOCAL(m+i, def);
                 }
             }
@@ -5015,7 +5512,18 @@ _PyEval_MakeFrameVector(PyThreadState *tstate,
             if (con->fc_kwdefaults != NULL) {
                 PyObject *def = PyDict_GetItemWithError(con->fc_kwdefaults, varname);
                 if (def) {
+                    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+                        _PyAnota_WatchCheckObject(def, _PyAnota_WATCH_R) < 0) {
+                        goto fail;
+                    }
+#ifdef ANOTA_COPY_CONSTS
+                    def = _PyAnotaTaint_DefaultCopy(def);
+                    if (def == NULL) {
+                        goto fail;
+                    }
+#else
                     Py_INCREF(def);
+#endif
                     SETLOCAL(i, def);
                     continue;
                 }
@@ -5057,6 +5565,15 @@ _PyEval_MakeFrameVector(PyThreadState *tstate,
         PyObject *o = PyTuple_GET_ITEM(con->fc_closure, i);
         Py_INCREF(o);
         freevars[PyTuple_GET_SIZE(co->co_cellvars) + i] = o;
+    }
+
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_SLOTS) &&
+        (anota_check_arg_slots(f, co) < 0 || _PyAnota_WatchNoteFrameCells(f) < 0)) {
+        goto fail;
+    }
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_MX) &&
+        _PyAnota_WatchCheckFrameReceiver(f, con) < 0) {
+        goto fail;
     }
 
     return f;
@@ -5358,6 +5875,11 @@ unpack_iterable(PyThreadState *tstate, PyObject *v,
 
     for (; i < argcnt; i++) {
         w = PyIter_Next(it);
+        if (w != NULL && _PyAnota_WatchActive && !anota_iter_checks_items(it) &&
+            _PyAnota_CheckReadObject(tstate, w) < 0) {
+            Py_DECREF(w);
+            goto Error;
+        }
         if (w == NULL) {
             /* Iterator done, via error or exhaustion. */
             if (!_PyErr_Occurred(tstate)) {
@@ -5400,6 +5922,13 @@ unpack_iterable(PyThreadState *tstate, PyObject *v,
         goto Error;
     *--sp = l;
     i++;
+    if (_PyAnota_WatchActive && !anota_iter_checks_items(it)) {
+        for (Py_ssize_t k = 0; k < PyList_GET_SIZE(l); k++) {
+            if (_PyAnota_CheckReadObject(tstate, PyList_GET_ITEM(l, k)) < 0) {
+                goto Error;
+            }
+        }
+    }
 
     ll = PyList_GET_SIZE(l);
     if (ll < argcntafter) {
@@ -5944,6 +6473,7 @@ call_function(PyThreadState *tstate,
     PyObject **pfunc = (*pp_stack) - oparg - 1;
     PyObject *func = *pfunc;
     PyObject *x, *w;
+    PyObject *taint_sources;
     if (_PyAnota_CheckExecObject(tstate, func) < 0) {
         while ((*pp_stack) > pfunc) {
             w = EXT_POP(*pp_stack);
@@ -5956,9 +6486,9 @@ call_function(PyThreadState *tstate,
     PyObject **stack = (*pp_stack) - nargs - nkwargs;
 
     /* ANOTA_TAINT: check taint policy for vectorcall. */
-    int taint_found = _PyAnotaTaint_CheckVectorcall(
+    taint_sources = _PyAnotaTaint_CheckVectorcall(
         tstate, func, stack, nargs, nkwargs, kwnames);
-    if (taint_found < 0) {
+    if (taint_sources == NULL) {
         while ((*pp_stack) > pfunc) {
             w = EXT_POP(*pp_stack);
             Py_DECREF(w);
@@ -5974,8 +6504,9 @@ call_function(PyThreadState *tstate,
     }
 
     if (x != NULL) {
-        _PyAnotaTaint_PostCall(func, x, taint_found);
+        _PyAnotaTaint_PostCallRef(func, &x, taint_sources);
     }
+    Py_DECREF(taint_sources);
 
     assert((x != NULL) ^ (_PyErr_Occurred(tstate) != NULL));
 
@@ -5996,6 +6527,7 @@ do_call_core(PyThreadState *tstate,
              PyObject *kwdict)
 {
     PyObject *result;
+    PyObject *taint_sources;
 
     /* ANOTA_WATCH execute check for callables invoked via CALL_FUNCTION_EX. */
     if (_PyAnota_CheckExecObject(tstate, func) < 0) {
@@ -6003,20 +6535,21 @@ do_call_core(PyThreadState *tstate,
     }
 
     /* ANOTA_TAINT: check taint policy for CALL_FUNCTION_EX-style calls. */
-    int taint_found = _PyAnotaTaint_CheckTupleDictCall(
+    taint_sources = _PyAnotaTaint_CheckTupleDictCall(
             tstate,
             func,
             callargs,
             kwdict);
-    if (taint_found < 0) {
+    if (taint_sources == NULL) {
         return NULL;
     }
 
     if (PyCFunction_CheckExact(func) || PyCMethod_CheckExact(func)) {
         C_TRACE(result, PyObject_Call(func, callargs, kwdict));
         if (result != NULL) {
-            _PyAnotaTaint_PostCall(func, result, taint_found);
+            _PyAnotaTaint_PostCallRef(func, &result, taint_sources);
         }
+        Py_DECREF(taint_sources);
         return result;
     }
     else if (Py_IS_TYPE(func, &PyMethodDescr_Type)) {
@@ -6041,16 +6574,18 @@ do_call_core(PyThreadState *tstate,
                                     nargs - 1,
                                     kwdict));
             if (result != NULL) {
-                _PyAnotaTaint_PostCall(func, result, taint_found);
+                _PyAnotaTaint_PostCallRef(func, &result, taint_sources);
             }
             Py_DECREF(func);
+            Py_DECREF(taint_sources);
             return result;
         }
     }
     result = PyObject_Call(func, callargs, kwdict);
     if (result != NULL) {
-        _PyAnotaTaint_PostCall(func, result, taint_found);
+        _PyAnotaTaint_PostCallRef(func, &result, taint_sources);
     }
+    Py_DECREF(taint_sources);
     return result;
 }
 

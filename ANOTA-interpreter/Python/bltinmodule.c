@@ -5,6 +5,8 @@
 #include "anota_execution.h"
 #include "anota_taint.h"
 #include "anota_syscall.h"
+#include "anota_policy.h"
+#include "anota_report.h"
 #include <ctype.h>
 #include "pycore_ast.h"           // _PyAST_Validate()
 #include "pycore_compile.h"       // _PyAST_Compile()
@@ -32,13 +34,34 @@ _Py_IDENTIFIER(stderr);
 PyDoc_STRVAR(anota_syscall_signal_start_doc,
 "ANOTA_SYSCALL_SIGNAL_START(pid=None)\n\
 \n\
-Request the external syscall monitor to begin tracing. If *pid* is provided,\n\
-only syscalls from that process will be observed; otherwise, all processes are traced.");
+Upload current policies and trace *pid* (default: this process) and its\n\
+future descendants. Wait for the Aya monitor to acknowledge installation.");
+
+PyDoc_STRVAR(anota_config_doc,
+"ANOTA_CONFIG($module, /, *, on_violation=None, per_kind=None,\n\
+             report_file=None, trace=None, toctou_sensitive=None,\n\
+             builtin_rules=None, syscall_ignore_imports=None)\n\
+--\n\
+\n\
+Configure how ANOTA violations are handled and return the effective\n\
+configuration as a dict. None leaves a setting unchanged.\n\
+on_violation ('log', 'raise' or 'abort') applies to every kind; per_kind\n\
+maps TAINT, WATCH, EXECUTION, SYSCALL or URL to a response and is applied\n\
+afterwards. report_file names the JSON-lines report file ('' : use\n\
+$ANOTA_REPORT_FILE again). trace enables the taint propagation trace.\n\
+toctou_sensitive (True/False, or the pattern names 'check-then-use' and\n\
+'create-then-restrict'; True is both) makes every regular file that tainted\n\
+data is written to subject to the eBPF monitor's TOCTOU checks; builtin_rules\n\
+is a list of the monitor's built-in rules ('create-then-restrict',\n\
+'lost-race'). Both override ANOTA_TOCTOU_SENSITIVE / ANOTA_BUILTIN_RULES.\n\
+syscall_ignore_imports (True/False) exempts the import system's file reads\n\
+from ANOTA_SYSCALL path rules (overrides ANOTA_SYSCALL_IGNORE_IMPORTS).\n\
+Invalid values raise and change nothing.");
 
 PyDoc_STRVAR(anota_syscall_signal_stop_doc,
 "ANOTA_SYSCALL_SIGNAL_STOP()\n\
 \n\
-Request the external syscall monitor to stop tracing.");
+Stop this monitoring session and its descendants; wait for acknowledgement.");
 
 #include "clinic/bltinmodule.c.h"
 
@@ -1986,6 +2009,19 @@ builtin_print(PyObject *self, PyObject *const *args, Py_ssize_t nargs, PyObject 
             Py_RETURN_NONE;
     }
 
+    if (_PyAnotaSyscall_ToctouSensitiveOn) {
+        int anota_fd = _PyIO_AnotaStreamFd(file);
+        for (i = 0; i < nargs && anota_fd >= 0; i++) {
+            _PyAnotaSyscall_ToctouWrite(anota_fd, args[i]);
+        }
+        if (anota_fd >= 0 && sep != NULL && sep != Py_None) {
+            _PyAnotaSyscall_ToctouWrite(anota_fd, sep);
+        }
+        if (anota_fd >= 0 && end != NULL && end != Py_None) {
+            _PyAnotaSyscall_ToctouWrite(anota_fd, end);
+        }
+    }
+
     if (sep == Py_None) {
         sep = NULL;
     }
@@ -2960,8 +2996,13 @@ static PyMethodDef builtin_methods[] = {
     BUILTIN_OCT_METHODDEF
     BUILTIN_ORD_METHODDEF
     BUILTIN_POW_METHODDEF
-    {"ANOTA_TAINT",     (PyCFunction)_PyAnota_Taint,                     METH_VARARGS | METH_KEYWORDS, NULL},
-    {"ANOTA_SYSCALL_SIGNAL_START", (PyCFunction)_PyAnotaSyscall_SignalStart,
+    {"CLEAR", (PyCFunction)(void(*)(void))_PyAnota_Clear, METH_FASTCALL, "CLEAR(handle) removes one annotation, CLEAR(<restated annotation>) the latest equal one; CLEAR() resets all policy families."},
+    {"ANOTA_CLEAR", (PyCFunction)(void(*)(void))_PyAnota_Clear, METH_FASTCALL, "Alias for CLEAR."},
+    {"ANOTA_CONFIG", (PyCFunction)(void(*)(void))_PyAnota_Config,
+     METH_VARARGS | METH_KEYWORDS, anota_config_doc},
+    {"_ANOTA_CHECK_URL", (PyCFunction)_PyAnotaSyscall_CheckURL, METH_VARARGS, NULL},
+    {"_ANOTA_URL_ACTIVE", (PyCFunction)_PyAnotaSyscall_URLActive, METH_NOARGS, NULL},
+    {"ANOTA_SYSCALL_SIGNAL_START", (PyCFunction)(void(*)(void))_PyAnotaSyscall_SignalStart,
      METH_VARARGS | METH_KEYWORDS, anota_syscall_signal_start_doc},
     {"ANOTA_SYSCALL_SIGNAL_STOP", (PyCFunction)_PyAnotaSyscall_SignalStop,
      METH_NOARGS, anota_syscall_signal_stop_doc},
@@ -3009,6 +3050,23 @@ _PyBuiltin_Init(PyInterpreterState *interp)
     if (mod == NULL)
         return NULL;
     dict = PyModule_GetDict(mod);
+
+    if (_PyAnotaReport_Init(dict) < 0) {
+        Py_DECREF(mod);
+        return NULL;
+    }
+    if (_PyAnotaSyscall_Init() < 0) {
+        Py_DECREF(mod);
+        return NULL;
+    }
+
+    PyObject *taint = _PyAnotaTaint_GetSingleton();
+    if (taint == NULL || PyDict_SetItemString(dict, "ANOTA_TAINT", taint) < 0) {
+        Py_XDECREF(taint);
+        Py_DECREF(mod);
+        return NULL;
+    }
+    Py_DECREF(taint);
 
     /* Expose ANOTA_WATCH singleton in builtins so that user code can write
        ANOTA_WATCH.ALLOW(obj, "R"), etc. */

@@ -2,6 +2,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include "Python.h"
+#include "anota_syscall.h"
 #include "pycore_object.h"
 #include "structmember.h"         // PyMemberDef
 #include <stdbool.h>
@@ -84,6 +85,12 @@ _PyFileIO_closed(PyObject *self)
     return ((fileio *)self)->fd < 0;
 }
 
+int
+_PyFileIO_AnotaFd(PyObject *obj)
+{
+    return obj != NULL && PyObject_TypeCheck(obj, &PyFileIO_Type) ? ((fileio *)obj)->fd : -1;
+}
+
 /* Because this can call arbitrary code, it shouldn't be called when
    the refcount is 0 (that is, not directly from tp_dealloc unless
    the refcount has been temporarily re-incremented). */
@@ -107,6 +114,9 @@ fileio_dealloc_warn(fileio *self, PyObject *source)
 static int
 internal_close(fileio *self)
 {
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_ClosedFd(self->fd);
+#endif
     int err = 0;
     int save_errno = 0;
     if (self->fd >= 0) {
@@ -120,6 +130,9 @@ internal_close(fileio *self)
             save_errno = errno;
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
+#ifndef MS_WINDOWS
+        _PyAnotaSyscall_CloseDone(fd);
+#endif
     }
     if (err < 0) {
         errno = save_errno;
@@ -235,6 +248,11 @@ _io_FileIO___init___impl(fileio *self, PyObject *nameobj, const char *mode,
     int flags = 0;
     int fd = -1;
     int fd_is_own = 0;
+#ifndef MS_WINDOWS
+    PyObject *anota_checked = NULL;
+    unsigned long anota_stamp = 0;
+    unsigned long long anota_epoch = 0;
+#endif
 #ifdef O_CLOEXEC
     int *atomic_flag_works = &_Py_open_cloexec_works;
 #elif !defined(MS_WINDOWS)
@@ -360,9 +378,27 @@ _Py_COMP_DIAG_POP
     flags |= O_CLOEXEC;
 #endif
 
+#ifndef MS_WINDOWS
+#endif
     if (PySys_Audit("open", "Osi", nameobj, mode, flags) < 0) {
         goto error;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_Active()) {
+        int anota_rc = 0;
+        if (fd >= 0) {
+            anota_rc = _PyAnotaSyscall_ObserveFdOpen("FileIO", fd, flags);
+        }
+        else if (opener == Py_None) {
+            anota_stamp = _PyAnotaSyscall_CheckStamp();
+            anota_rc = _PyAnotaSyscall_ObserveOpenPath("OPEN", name, NULL, ANOTA_DIR_FD_CWD,
+                                                       flags, 0666, &anota_checked);
+        }
+        if (anota_rc < 0) {
+            goto error;
+        }
+    }
+#endif
 
     if (fd >= 0) {
         self->fd = fd;
@@ -378,6 +414,9 @@ _Py_COMP_DIAG_POP
 
         errno = 0;
         if (opener == Py_None) {
+#ifndef MS_WINDOWS
+            anota_epoch = _PyAnotaSyscall_FdEpoch();
+#endif
             do {
                 Py_BEGIN_ALLOW_THREADS
 #ifdef MS_WINDOWS
@@ -428,6 +467,17 @@ _Py_COMP_DIAG_POP
             PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, nameobj);
             goto error;
         }
+#ifndef MS_WINDOWS
+        if (opener != Py_None &&
+            _PyAnotaSyscall_ObserveFdOpen("FileIO", self->fd, flags) < 0) {
+            goto error;
+        }
+        if (opener == Py_None &&
+            _PyAnotaSyscall_OpenedFd(self->fd, anota_checked, flags, anota_stamp,
+                                     anota_epoch) < 0) {
+            goto error;
+        }
+#endif
 
 #ifndef MS_WINDOWS
         if (_Py_set_inheritable(self->fd, 0, atomic_flag_works) < 0)
@@ -508,6 +558,9 @@ _Py_COMP_DIAG_POP
 #endif /* USE_UNICODE_WCHAR_CACHE */
 #endif
     Py_CLEAR(stringobj);
+#ifndef MS_WINDOWS
+    Py_XDECREF(anota_checked);
+#endif
     return ret;
 }
 
@@ -646,7 +699,7 @@ _io_FileIO_readinto_impl(fileio *self, Py_buffer *buffer)
     if (!self->readable)
         return err_mode("reading");
 
-    n = _Py_read(self->fd, buffer->buf, buffer->len);
+    n = _PyAnota_Read(self->fd, buffer->buf, buffer->len, "FileIO.readinto", "READ");
     /* copy errno because PyBuffer_Release() can indirectly modify it */
     err = errno;
 
@@ -751,9 +804,9 @@ _io_FileIO_readall_impl(fileio *self)
             }
         }
 
-        n = _Py_read(self->fd,
-                     PyBytes_AS_STRING(result) + bytes_read,
-                     bufsize - bytes_read);
+        n = _PyAnota_Read(self->fd,
+                          PyBytes_AS_STRING(result) + bytes_read,
+                          bufsize - bytes_read, "FileIO.readall", "READ");
 
         if (n == 0)
             break;
@@ -816,7 +869,7 @@ _io_FileIO_read_impl(fileio *self, Py_ssize_t size)
         return NULL;
     ptr = PyBytes_AS_STRING(bytes);
 
-    n = _Py_read(self->fd, ptr, size);
+    n = _PyAnota_Read(self->fd, ptr, size, "FileIO.read", "READ");
     if (n == -1) {
         /* copy errno because Py_DECREF() can indirectly modify it */
         int err = errno;
@@ -862,7 +915,8 @@ _io_FileIO_write_impl(fileio *self, Py_buffer *b)
     if (!self->writable)
         return err_mode("writing");
 
-    n = _Py_write(self->fd, b->buf, b->len);
+    _PyAnotaSyscall_TOCTOU_WRITE(self->fd, b->obj);
+    n = _PyAnota_Write(self->fd, b->buf, b->len, "FileIO.write", "WRITE");
     /* copy errno because PyBuffer_Release() can indirectly modify it */
     err = errno;
 

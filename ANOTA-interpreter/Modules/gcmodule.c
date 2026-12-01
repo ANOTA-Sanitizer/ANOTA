@@ -2352,11 +2352,17 @@ _PyObject_GC_Resize(PyVarObject *op, Py_ssize_t nitems)
         return (PyVarObject *)PyErr_NoMemory();
     }
 
+    _PyAnotaLabelToken token;
+    if (_PyAnotaLabel_PrepareMove((PyObject *)op, &token) < 0) {
+        return NULL;
+    }
     PyGC_Head *g = AS_GC(op);
+    PyVarObject *old_op = op;
     g = (PyGC_Head *)PyObject_Realloc(g,  sizeof(PyGC_Head) + basicsize);
     if (g == NULL)
         return (PyVarObject *)PyErr_NoMemory();
     op = (PyVarObject *) FROM_GC(g);
+    _PyAnotaLabel_CommitMove(old_op, (PyObject *)op, &token);
     Py_SET_SIZE(op, nitems);
     return op;
 }
@@ -2372,6 +2378,7 @@ PyObject_GC_Del(void *op)
     if (gcstate->generations[0].count > 0) {
         gcstate->generations[0].count--;
     }
+    _PyAnotaLabel_Retire(op);
     PyObject_Free(g);
 }
 

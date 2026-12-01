@@ -129,6 +129,7 @@ PySlice_New(PyObject *start, PyObject *stop, PyObject *step)
         obj = interp->slice_cache;
         interp->slice_cache = NULL;
         _Py_NewReference((PyObject *)obj);
+        _PyAnotaLabel_NewLifetime((PyObject *)obj);
     }
     else {
         obj = PyObject_GC_New(PySliceObject, &PySlice_Type);
@@ -336,6 +337,7 @@ slice_dealloc(PySliceObject *r)
     Py_DECREF(r->start);
     Py_DECREF(r->stop);
     if (interp->slice_cache == NULL) {
+        _PyAnotaLabel_Retire(r);
         interp->slice_cache = r;
     }
     else {

@@ -1,4 +1,5 @@
 #include "Python.h"
+#include "pycore_anota_label.h"
 #include "pycore_pymem.h"         // _PyTraceMalloc_Config
 
 #include <stdbool.h>
@@ -706,6 +707,7 @@ PyObject_Realloc(void *ptr, size_t new_size)
 void
 PyObject_Free(void *ptr)
 {
+    _PyAnotaLabel_Retire(ptr);
     _PyObject.free(_PyObject.ctx, ptr);
 }
 

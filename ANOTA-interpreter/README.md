@@ -1,277 +1,205 @@
-# ANOTA Instrumentation Guide
+# ANOTA interpreter
 
-This repository extends CPython 3.10 with a family of ANOTA security hooks. The goal of this document is to describe each component’s purpose, public interface, the available test scripts, and explain how to build the instrumented interpreter.
+ANOTA is CPython 3.10.13 with four annotation primitives for finding business-logic
+vulnerabilities at run time ("Anota: Identifying Business Logic Vulnerabilities via
+Annotation-Based Sanitization", NDSS 2026). A developer states what a piece of code must not do;
+the interpreter reports every execution that breaks the annotation:
 
-## Building the Interpreter
+- `ANOTA_EXECUTION`: a program point that must not be reached (under a condition);
+- `ANOTA_WATCH`: which reads, writes and calls of an object are allowed;
+- `ANOTA_TAINT`: data that must not reach a sink unless it passed a sanitizer;
+- `ANOTA_SYSCALL`: the files, programs and network addresses a region may use.
 
-The project follows CPython’s normal build layout. The steps below assume a Debian/Ubuntu-style environment; adjust package names as needed for other platforms.
+The annotations are builtins; no import is needed. `syscall-module/` holds an optional eBPF
+daemon that applies `ANOTA_SYSCALL` rules to native code and child processes as well.
 
-### 1. Install System Dependencies
-
-```bash
-sudo apt update
-sudo apt install -y \
-    build-essential \
-    gdb \
-    lcov \
-    libbz2-dev \
-    libffi-dev \
-    libgdbm-dev \
-    liblzma-dev \
-    libncursesw5-dev \
-    libnss3-dev \
-    libreadline-dev \
-    libsqlite3-dev \
-    libssl-dev \
-    tk-dev \
-    uuid-dev \
-    zlib1g-dev
-```
-
-These match the packages recommended by `Doc/README.rst` for building Python with all optional modules enabled.
-
-### 2. Configure
-
-From the repository root:
+## Build
 
 ```bash
-./configure --enable-optimizations --with-lto
-```
-
-- `--enable-optimizations` enables profile-guided optimizations (PGO).
-- `--with-lto` turns on link-time optimization when supported by the toolchain.
-
-Use `./configure --help` to inspect additional options (e.g., `--with-pydebug` for a debug build).
-
-### 3. Build
-
-```bash
+sudo apt install build-essential libbz2-dev libffi-dev libgdbm-dev liblzma-dev \
+    libncursesw5-dev libreadline-dev libsqlite3-dev libssl-dev tk-dev uuid-dev zlib1g-dev
+./configure --with-ensurepip=install     # optional: --prefix=DIR, then make install
 make -j"$(nproc)"
+samples/run_samples.sh ./python
 ```
 
-### 4. Run Tests
+An out-of-tree build works the same way (run `configure` from an empty directory). The
+interpreter keeps CPython's object layout, so binary wheels from PyPI work.
 
-Run the standard CPython regression suite:
+## Annotations
 
-```bash
-make test
-```
+### Handles, `CLEAR` and `with`
 
-For the ANOTA features specifically, execute:
-
-```bash
-./python anota_object_access_test.py
-./python anota_taint_test.py
-./python anota_syscall_test.py
-```
-
-### 5. Optional Installation
-
-If you want to install the instrumented interpreter system-wide (not usually required for development):
-
-```bash
-sudo make altinstall
-```
-
-`altinstall` avoids overwriting the system’s default `python3`.
-
-### 6. Optional Syscall Monitor Integration
-
-The Rust daemon under `syscall-module/` requires the nightly toolchain because
-its dependencies currently target `edition2024`. Install it once via
-
-```bash
-rustup toolchain install nightly
-```
-
-Then run the end-to-end integration test:
-
-```bash
-./python anota_syscall_integration_test.py
-```
-
-The script automatically builds the daemon using `cargo +nightly` and exercises
-the `ANOTA_SYSCALL_SIGNAL_START/STOP` helpers.
-
-Note: the Aya crates required by the daemon are vendored under
-`syscall-module/aya-src`, so no network access or git submodules are necessary.
-
-### Syscall Tracepoint Overview
-
-The Rust crate at `syscall-module/syscall-tracepoint/` provides the low-level
-syscall monitors used by the daemon. It attaches to Linux syscall tracepoints,
-collects per-call metadata, and forwards events through the shared types in
-`syscall-tracepoint-common` to the rest of the workspace. You typically do not
-need to touch it directly—building the daemon or running the integration tests
-automatically compiles the tracepoint code alongside its eBPF helpers.
-
-## Table of Contents
-
-1. ANOTA_EXECUTION (`Python/anota_execution.c`)
-2. ANOTA_WATCH (`Python/anota_watch.c`)
-3. ANOTA_TAINT (`Python/anota_taint.c`)
-4. ANOTA_SYSCALL (`Python/anota_syscall.c`)
-5. Test Suites
-
----
-
-## 1. ANOTA_EXECUTION (`Python/anota_execution.c`)
-
-### Usage Summary
-
-`ANOTA_EXECUTION` provides a single guard primitive:
+Every `ALLOW`, `BLOCK` and `ANOTA_TAINT` call installs one annotation and returns its handle.
 
 ```python
-ANOTA_EXECUTION.BLOCK(condition, msg=None)
+rule = ANOTA_SYSCALL.READ.BLOCK(PATH="/etc/")            # statement form: annotate ...
+load_settings()
+CLEAR(rule)                                              # ... and remove it afterwards
+
+CLEAR(ANOTA_SYSCALL.READ.BLOCK(PATH="/etc/"))            # the same, restating the annotation
+
+with ANOTA_SYSCALL.FILE.ALLOW(PATH=static_dir + "/"):    # removed when the block ends
+    send_file(name)
+
+ANOTA_SYSCALL.NETWORK.CLEAR()                            # every rule of one scope
+CLEAR()                                                  # every annotation
 ```
 
-- If `condition` is truthy, execution continues normally.
-- If it is falsy, a `RuntimeError` is raised (optionally containing `msg`), allowing you to stop unsafe flows early.
+`CLEAR` is also available as `ANOTA_CLEAR`, and a handle has `.clear()` and `.active`.
 
-Typical use cases:
-
-- Hardening privilege checks (`ANOTA_EXECUTION.BLOCK(user.is_admin)`).
-- Preventing optional code from running when prerequisites are missing.
-
----
-
-## 2. ANOTA_WATCH (`Python/anota_watch.c`)
-
-### Usage Summary
-
-`ANOTA_WATCH` lets you gate reads (`R`), writes (`W`), and execution (`X`) against specific objects or their members:
+### `ANOTA_EXECUTION`
 
 ```python
-ANOTA_WATCH.ALLOW(obj, "RW", key=None)
-ANOTA_WATCH.BLOCK(obj, "X", key=None)
-ANOTA_WATCH.CLEAR(obj, key=None)
+ANOTA_EXECUTION.BLOCK(user.type != "admin")     # violation if the condition is true
+ANOTA_EXECUTION.BLOCK()                         # violation whenever this line runs
+ANOTA_EXECUTION.REQUIRE(user.is_admin)          # violation if the condition is false
+```
+
+All three take an optional `msg=`.
+
+### `ANOTA_WATCH`
+
+```python
+ANOTA_WATCH.ALLOW(admin_data, "r")                       # reads only: writes are violations
+ANOTA_WATCH.BLOCK(admin_api, "x")                        # calling it is a violation
+ANOTA_WATCH.BLOCK(account, "W", member=ANOTA_WATCH.ATTR("balance"))
+ANOTA_WATCH.BLOCK(ANOTA_WATCH.INSTANCES(User, member=ANOTA_WATCH.ATTR("email")), "R",
+                  when=lambda user: user.id != session["user_id"])
+ANOTA_WATCH.CON(passwd_cmp, fixed_args, random_args)    # timing side channel test
+ANOTA_WATCH.CLEAR(target)
 ANOTA_WATCH.CLEAR_ALL()
 ```
 
-- Use `ALLOW` when you want to specify the exact set of modes that remain permitted; everything else is implicitly denied.
-- Use `BLOCK` for one-off denials.
-- Provide `key` (attribute name, dict key, index, etc.) to scope policies to individual fields.
-- `CLEAR`/`CLEAR_ALL` remove policies so code can proceed normally again.
+- Modes are `R`, `W` and `X`, in any combination and case.
+- Selectors: an object, `ATTR(obj, "name")`, `ITEM(container, key)`, `CELL(function, "var")`,
+  `CODE_SLOT(function, "var")`, `FRAME_SLOT(frame, "var")`. `member=ATTR("name")` or
+  `member=ITEM(key)` selects a member of the target.
+- `INSTANCES(T, member=...)` covers every instance of class `T`, including those created later.
+- `when=f` (BLOCK only) reports an access only when `f(obj)` is true. `obj` is the instance, the
+  owner of the attribute or the container of the item.
+- `CON(callable, fixed_args, random_args, number_measurements=5000, threshold=4.5)` calls the
+  callable alternately with the two argument tuples and reports a violation if its timing depends
+  on which one it got.
 
----
-
-## 3. ANOTA_TAINT (`Python/anota_taint.c`)
-
-### Usage Summary
-
-```python
-ANOTA_TAINT(obj, sanitization=[hash], Sink=[print])
-```
-
-- `obj` becomes tainted and will propagate warnings if it reaches listed sinks.
-- Any function listed under `sanitization` clears taint on its return value.
-- Any function listed under `Sink` raises `RuntimeError` when called with tainted arguments.
-- Ideal for hardening serialization routines, dangerous exports, or command execution helpers.
-
----
-
-## 4. ANOTA_SYSCALL (`Python/anota_syscall.c`)
-
-### Usage Summary
-
-`ANOTA_SYSCALL` lets you monitor file, process, and network operations issued through CPython’s standard wrappers. Policies can be written globally or scoped to a particular operation:
+### `ANOTA_TAINT`
 
 ```python
-ANOTA_SYSCALL.READ.BLOCK(PATH="/etc/passwd")
-ANOTA_SYSCALL.READ.ALLOW(PATH="/var/log/")
-ANOTA_SYSCALL.CONNECT.BLOCK(DOMAIN="*.example.com")
-ANOTA_SYSCALL.CONNECT.BLOCK(IP="10.*")
-ANOTA_SYSCALL.SOCKET.BLOCK(PROTOCOL="TCP")
+ANOTA_TAINT(pwd, sanitization=[hash], Sink=[print])
+ANOTA_TAINT(get_credential, Sink=[print])              # the function's results are sources
+ANOTA_TAINT(result, Sink=[print], deep=True)           # every str/bytes value inside result
+ANOTA_TAINT(ANOTA_TAINT.ENVIRON, Sink=[eval, exec])    # environment values the process inherited
+ANOTA_TAINT(os.environ, Sink=[eval, exec])             # every value read through os.environ
+ANOTA_TAINT.IS_TAINTED(obj)
+ANOTA_TAINT.CLEAR(obj)
+ANOTA_TAINT.CLEAR_ALL()
 ```
 
-- Accepted keywords: `PATH`, `DOMAIN`, `IP`, `PROTOCOL`. Supply only one per call.
-- Wildcards (`*`) are supported in all fields. Append `/` to a path to match an entire directory tree.
-- Global controls: `ANOTA_SYSCALL.ALLOW("execve")`, `ANOTA_SYSCALL.BLOCK("open", "execv")`.
-- Violations are logged to stderr so you can review which syscall and target triggered the policy.
-- System-wide collection is driven by the Rust daemon in `syscall-module`. Use helper functions such as `ANOTA_SYSCALL_SIGNAL_START(pid=None)` / `ANOTA_SYSCALL_SIGNAL_STOP()` to send `START`/`STOP` commands to `/tmp/anota_syscall.sock` and bracket the region you want to trace.
+- Taint follows values through operations, formatting, containers and function results. A sanitizer
+  clears it from its result.
+- Without `Sink=`, the sinks are `print`, `write` and `writelines`.
+- `deep=True` makes every non-empty `str`, `bytes` and `bytearray` inside a dict, list, tuple or
+  set a source; the container itself is not one.
+- `ANOTA_TAINT.ENVIRON` makes the environment values the process started with sources. Values the
+  program writes into `os.environ` itself are not sources.
+- A singleton or an interned string (such as the literal `"token"`) stands for unrelated values,
+  so it is not tainted: the annotation is logged and ignored.
 
----
+### `ANOTA_SYSCALL`
 
-## 5. Test Suites
+```python
+ANOTA_SYSCALL.BLOCK("execve", "execveat")                   # syscalls by name
+ANOTA_SYSCALL.READ.BLOCK(PATH="/etc/")                      # a directory ends in "/"
+ANOTA_SYSCALL.EXECVE.ALLOW(PATH="/bin/ls")                  # anything else is a violation
+ANOTA_SYSCALL.READ.BLOCK(BASENAME="*.pem", ICASE=True)
+ANOTA_SYSCALL.READ.BLOCK.BASENAME("*.pem", "*.key")         # field-call form
+ANOTA_SYSCALL.WRITE.BLOCK(PATH="/run/key", MODE_ANY=0o077)  # only when these mode bits are requested
+ANOTA_SYSCALL.NETWORK.BLOCK.SCHEME("file", "php")           # URLs opened by urllib and http.client
+ANOTA_SYSCALL.NETWORK.BLOCK(HOST=["video.example"])
+ANOTA_SYSCALL.NETWORK.BLOCK(IP=ANOTA_SYSCALL.INTERNAL)      # loopback, private and link-local addresses
+ANOTA_SYSCALL.CONNECT.BLOCK(IP="10.0.0.0/8")
+ANOTA_SYSCALL.SOCKET.BLOCK(PROTOCOL="UDP")
+ANOTA_SYSCALL.TOCTOU.BLOCK(PATH="/srv/uploads/")            # eBPF daemon only
+```
 
-### 5.1 `anota_object_access_test.py`
+- A scope is a syscall name (`OPENAT`, `EXECVE`, `CONNECT`, ...) or a group: `FILE`, `OPEN`,
+  `READ`, `WRITE`, `NETWORK`, `URL`.
+- The fields are `PATH`, `BASENAME`, `DOMAIN`, `IP`, `PROTOCOL`, `SCHEME` and `HOST`, one per call.
+  A list value gives alternatives.
+- A matching `BLOCK` is a violation. If a scope has `ALLOW` rules, a target must match one of them.
+- `ANOTA_POLICY_VERSION=1` (default): `*` in a path also matches `/`, and `IP` is compared as text.
+  With `2`: `*` stays within one path segment, `**` matches any number of segments, `IP` takes
+  addresses and CIDRs, and a `PATH` must be absolute.
+- Without the daemon, rules are checked in-process, in the interpreter's file, process, socket and
+  URL functions.
 
-- Exercises ANOTA_WATCH and ANOTA_EXECUTION behavior.
-- Run with the instrumented interpreter:
+## Violations
 
-  ```
-  ./python anota_object_access_test.py
-  ```
+By default a violation is reported and the program continues. The report is one line on stderr:
 
-- Coverage:
-  - Object-level read/execution policies and their interaction with bytecode opcodes.
-  - Attribute and subscript read/write policies.
-  - Mode allow-mask semantics.
+```
+ANOTA_SYSCALL violation: READ OPEN PATH /etc/passwd (target blocked)
+```
 
-### 5.2 `anota_taint_test.py`
+With `raise`, the operation fails with `AnotaViolation` (a `RuntimeError`) before it takes effect.
+With `abort`, the process aborts after the report.
 
-- Validates ANOTA_TAINT hook behavior.
-- Run with:
+## Run-time options
 
-  ```
-  ./python anota_taint_test.py
-  ```
+Environment variables, read at start-up:
 
-- Coverage:
-  - Registering tainted objects.
-  - Ensuring sinks raise on tainted inputs.
-  - Sanitizer propagation and clearing.
-  - Helper assertions: `expect_runtime_error`, etc.
+| Variable | Meaning |
+|---|---|
+| `ANOTA_ON_VIOLATION` | `log` (default), `raise` or `abort` |
+| `ANOTA_ON_VIOLATION_<KIND>` | the same for one kind: `TAINT`, `WATCH`, `EXECUTION`, `SYSCALL`, `URL` |
+| `ANOTA_REPORT_FILE` | also append one JSON record per violation to this file |
+| `ANOTA_REPORT_PREVIEW=1` | add the first 32 characters of a `str`/`bytes` value to reports |
+| `ANOTA_TAINT_TRACE=1` | print every taint propagation step |
+| `ANOTA_TAINT_MODE` | `explicit` (default): explicit data flow; `implicit`: every argument flows into every result |
+| `ANOTA_TAINT_FIELD_DEPTH` | object-field depth checked at named sinks (default 2, 0 = off) |
+| `ANOTA_TAINT_WALK_LIMIT` | references examined per container walk (default 1000000) |
+| `ANOTA_ANNOTATION_ERRORS=raise` | raise on an annotation that cannot be installed (default: log it and ignore it) |
+| `ANOTA_COMPAT=1` | `ANOTA_EXECUTION.BLOCK(cond)` reports when `cond` is false, with a `DeprecationWarning` |
+| `ANOTA_POLICY_VERSION` | `ANOTA_SYSCALL` pattern semantics, `1` (default) or `2` |
+| `ANOTA_SYSCALL_IGNORE_IMPORTS=1` | path rules skip the file reads of the import system |
+| `ANOTA_SYSCALL_BACKEND=ebpf` | send `ANOTA_SYSCALL` rules to the eBPF daemon |
+| `ANOTA_SYSCALL_SOCKET` | daemon socket (default `/tmp/anota_syscall.sock`) |
+| `ANOTA_TOCTOU_SENSITIVE` | eBPF: files written with tainted data get TOCTOU checks (`1`, `check-then-use`, `create-then-restrict`) |
+| `ANOTA_BUILTIN_RULES` | eBPF: built-in rules for the whole session (`create-then-restrict`, `lost-race`) |
+| `ANOTA_DFSAN_CLANG`, `ANOTA_DFSAN_RUNTIME`, `ANOTA_DFSAN_EMBEDDED_RUNTIME` | building C extensions with DataFlowSanitizer (`Lib/anota_native.py`) |
 
-### 5.3 `anota_syscall_test.py`
+At run time, `ANOTA_CONFIG(...)` changes the same settings and returns the effective
+configuration as a dict. Its keywords are `on_violation`, `per_kind` (e.g. `{"TAINT": "raise"}`),
+`report_file`, `trace`, `toctou_sensitive`, `builtin_rules` and `syscall_ignore_imports`.
 
-- Smoke-tests the ANOTA_SYSCALL controller in a non-fatal way (violations log but do not stop execution).
-- Run with:
+## eBPF daemon
 
-  ```
-  ./python anota_syscall_test.py
-  ```
+The daemon in `syscall-module/` observes the syscalls of the annotated process, its threads and
+its children in the kernel. Build and start it as described in
+[syscall-module/README.md](syscall-module/README.md), then run the application with:
 
-- Tests include:
-  - Blocking global syscalls like `open`.
-  - File/directory path policies (exact, directory prefixes, wildcards).
-  - Allow-list enforcement.
-  - Process execution monitoring (`execv`).
-  - Network policies (domain/IP allow/deny with wildcards).
-- Protocol-level blocking (`SOCKET` policy).
+```bash
+ANOTA_SYSCALL_BACKEND=ebpf ./python app.py
+```
 
-### 5.4 `anota_syscall_signal_test.py`
+`ANOTA_SYSCALL_SIGNAL_START()` and `ANOTA_SYSCALL_SIGNAL_STOP()` start and stop monitoring from
+inside a program instead.
 
-- Validates the `ANOTA_SYSCALL_SIGNAL_START/STOP` helpers that talk to the Rust monitoring daemon.
-- Run with:
+## Samples
 
-  ```
-  ./python anota_syscall_signal_test.py
-  ```
+`samples/` holds the paper's annotation examples as small programs. Each one runs with
+`on_violation="raise"` and prints `violation` or `ok` per step:
 
-- The script spins up a dummy UNIX socket server in `/tmp/anota_syscall.sock` and ensures the helpers emit `START [pid]` and `STOP` commands without errors.
+| Sample | Shows |
+|---|---|
+| `execution.py` | `EXECUTION.BLOCK(cond)`, `EXECUTION.BLOCK()` |
+| `watch.py` | `WATCH.ALLOW(.., 'r')`, `WATCH.BLOCK(.., 'x')`, `INSTANCES`, `with`, `WATCH.CON` |
+| `watch_when.py` | `WATCH.BLOCK(..., when=...)` |
+| `taint.py` | sources, sanitizers, sinks, a source function, the default sinks |
+| `taint_deep.py` | `ANOTA_TAINT(..., deep=True)` |
+| `taint_environ.py` | `ANOTA_TAINT(ANOTA_TAINT.ENVIRON, ...)` |
+| `syscall.py` | exec, path, glob and basename rules, `with`, `CLEAR`, `NETWORK.CLEAR()` |
+| `syscall_internal.py` | `NETWORK.BLOCK(IP=ANOTA_SYSCALL.INTERNAL)` |
+| `url_opener.py` | `NETWORK.BLOCK.SCHEME/HOST` on a URL filter that can be bypassed |
 
-### 5.5 `anota_syscall_integration_test.py`
-
-- Builds (if necessary) and launches the Rust daemon in `syscall-module`, then exercises the Python `ANOTA_SYSCALL_SIGNAL_START/STOP` helpers against the real control socket.
-- Run with:
-
-  ```
-  ./python anota_syscall_integration_test.py
-  ```
-
-- The script sets `ANOTA_SYSCALL_SKIP_EBPF=1` so no root privileges are required; it focuses on the control-plane integration.
-
-### 5.6 Additional Coverage
-
-- Interpreter bytecode tests (e.g., `test_nested_sink.py`, `test_taint_propagation.py`) integrate the taint hooks into real call flows.
-- When modifying policies, use the dedicated tests above to validate behavior, then run the broader CPython regression suite as needed.
-
----
-
-## Usage Notes
-
-1. Always launch the custom interpreter (`./python`) so that the ANOTA singletons are available in `builtins`.
-2. Policies persist within a process; call `ANOTA_* .clear()` between tests or when updating configuration at runtime.
-3. Violations generally log to stderr and raise `RuntimeError` only for ANOTA_TAINT and ANOTA_EXECUTION. ANOTA_SYSCALL currently logs without raising.
-4. Wildcards can be used in PATH, DOMAIN, IP, and PROTOCOL values. For directory scopes, add a trailing slash to enforce prefix matching.
+`samples/run_samples.sh [PYTHON]` runs them all and checks every outcome.

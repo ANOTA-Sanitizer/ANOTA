@@ -11,6 +11,7 @@
 
 #include "Python.h"
 #include "anota_syscall.h"
+#include "anota_taint.h"
 #include "pycore_fileutils.h"
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #ifdef MS_WINDOWS
@@ -986,6 +987,8 @@ typedef struct {
     PyObject *struct_rusage;
 #endif
     PyObject *st_mode;
+    PyObject *anota_environ;
+    PyObject *anota_environ_inherited;
 } _posixstate;
 
 
@@ -1657,6 +1660,60 @@ convertenviron(void)
     return d;
 }
 
+static PyModuleDef posixmodule;
+
+PyObject *
+_PyAnota_InheritedEnvironValues(void)
+{
+#ifdef MS_WINDOWS
+    PyErr_SetString(PyExc_NotImplementedError, "the inherited environment is known on POSIX only");
+    return NULL;
+#else
+    PyObject *name = PyUnicode_FromString("posix");
+    PyObject *m, *result, *k, *v0;
+    Py_ssize_t pos = 0;
+    _posixstate *st;
+    if (name == NULL) {
+        return NULL;
+    }
+    m = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (m == NULL) {
+        if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_NotImplementedError, "the posix module is not loaded");
+        }
+        return NULL;
+    }
+    if (!PyModule_Check(m) || PyModule_GetDef(m) != &posixmodule ||
+        (st = get_posix_state(m))->anota_environ == NULL) {
+        Py_DECREF(m);
+        PyErr_SetString(PyExc_NotImplementedError,
+                        "the environment at start-up was not recorded");
+        return NULL;
+    }
+    result = PyList_New(0);
+    if (result == NULL) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    while (PyDict_Next(st->anota_environ_inherited, &pos, &k, &v0)) {
+        PyObject *v = PyDict_GetItemWithError(st->anota_environ, k);
+        if (v == NULL && PyErr_Occurred()) {
+            Py_DECREF(result);
+            Py_DECREF(m);
+            return NULL;
+        }
+        if (v == v0 && PyList_Append(result, v0) < 0) {
+            Py_DECREF(result);
+            Py_DECREF(m);
+            return NULL;
+        }
+    }
+    Py_DECREF(m);
+    return result;
+#endif
+}
+
 /* Set a POSIX-specific error from errno, and return NULL */
 
 static PyObject *
@@ -2320,6 +2377,8 @@ _posix_clear(PyObject *module)
     Py_CLEAR(state->struct_rusage);
 #endif
     Py_CLEAR(state->st_mode);
+    Py_CLEAR(state->anota_environ);
+    Py_CLEAR(state->anota_environ_inherited);
     return 0;
 }
 
@@ -2345,6 +2404,8 @@ _posix_traverse(PyObject *module, visitproc visit, void *arg)
     Py_VISIT(state->struct_rusage);
 #endif
     Py_VISIT(state->st_mode);
+    Py_VISIT(state->anota_environ);
+    Py_VISIT(state->anota_environ_inherited);
     return 0;
 }
 
@@ -3253,6 +3314,11 @@ os_chmod_impl(PyObject *module, path_t *path, int mode, int dir_fd,
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_CHMOD, path->narrow, path->fd != -1, path->fd, dir_fd, 1, mode) < 0) {
+        return NULL;
+    }
+#endif
 
 #ifdef MS_WINDOWS
     Py_BEGIN_ALLOW_THREADS
@@ -3367,12 +3433,19 @@ os_fchmod_impl(PyObject *module, int fd, int mode)
     if (PySys_Audit("os.chmod", "iii", fd, mode, -1) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_CHMOD, NULL, 1, fd, -1, 1, mode) < 0) {
+        return NULL;
+    }
+#endif
 
     do {
         Py_BEGIN_ALLOW_THREADS
         res = fchmod(fd, mode);
         Py_END_ALLOW_THREADS
-    } while (res != 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (res != 0 && errno == EINTR &&
+             !(async_err = (PyErr_CheckSignals() < 0 ||
+                            _PyAnotaSyscall_ObserveFs(ANOTA_FS_CHMOD, NULL, 1, fd, -1, 1, mode) < 0)));
     if (res != 0)
         return (!async_err) ? posix_error() : NULL;
 
@@ -3402,6 +3475,11 @@ os_lchmod_impl(PyObject *module, path_t *path, int mode)
     if (PySys_Audit("os.chmod", "Oii", path->object, mode, -1) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_LCHMOD, path->narrow, 0, -1, -1, 1, mode) < 0) {
+        return NULL;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     res = lchmod(path->narrow, mode);
     Py_END_ALLOW_THREADS
@@ -3643,6 +3721,11 @@ os_chown_impl(PyObject *module, path_t *path, uid_t uid, gid_t gid,
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_CHOWN, path->narrow, path->fd != -1, path->fd, dir_fd, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
 #ifdef HAVE_FCHOWN
@@ -3710,12 +3793,19 @@ os_fchown_impl(PyObject *module, int fd, uid_t uid, gid_t gid)
     if (PySys_Audit("os.chown", "iIIi", fd, uid, gid, -1) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_CHOWN, NULL, 1, fd, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     do {
         Py_BEGIN_ALLOW_THREADS
         res = fchown(fd, uid, gid);
         Py_END_ALLOW_THREADS
-    } while (res != 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (res != 0 && errno == EINTR &&
+             !(async_err = (PyErr_CheckSignals() < 0 ||
+                            _PyAnotaSyscall_ObserveFs(ANOTA_FS_CHOWN, NULL, 1, fd, -1, 0, 0) < 0)));
     if (res != 0)
         return (!async_err) ? posix_error() : NULL;
 
@@ -3746,6 +3836,11 @@ os_lchown_impl(PyObject *module, path_t *path, uid_t uid, gid_t gid)
     if (PySys_Audit("os.chown", "OIIi", path->object, uid, gid, -1) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_LCHOWN, path->narrow, 0, -1, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     res = lchown(path->narrow, uid, gid);
     Py_END_ALLOW_THREADS
@@ -3947,6 +4042,12 @@ os_link_impl(PyObject *module, path_t *src, path_t *dst, int src_dir_fd,
                     dst_dir_fd == DEFAULT_DIR_FD ? -1 : dst_dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs2(ANOTA_FS_LINK, src->narrow, src_dir_fd,
+                                   dst->narrow, dst_dir_fd) < 0) {
+        return NULL;
+    }
+#endif
 
 #ifdef MS_WINDOWS
     Py_BEGIN_ALLOW_THREADS
@@ -4248,6 +4349,11 @@ os_listdir_impl(PyObject *module, path_t *path)
                     path->object ? path->object : Py_None) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_LISTDIR, path->narrow, path->fd != -1, path->fd, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 #if defined(MS_WINDOWS) && !defined(HAVE_OPENDIR)
     return _listdir_windows_no_opendir(path, NULL);
 #else
@@ -4504,6 +4610,11 @@ os_mkdir_impl(PyObject *module, path_t *path, int mode, int dir_fd)
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_MKDIR, path->narrow, 0, -1, dir_fd, 1, mode) < 0) {
+        return NULL;
+    }
+#endif
 
 #ifdef MS_WINDOWS
     Py_BEGIN_ALLOW_THREADS
@@ -4672,6 +4783,12 @@ internal_rename(path_t *src, path_t *dst, int src_dir_fd, int dst_dir_fd, int is
                     dst_dir_fd == DEFAULT_DIR_FD ? -1 : dst_dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs2(ANOTA_FS_RENAME, src->narrow, src_dir_fd,
+                                   dst->narrow, dst_dir_fd) < 0) {
+        return NULL;
+    }
+#endif
 
 #ifdef MS_WINDOWS
     Py_BEGIN_ALLOW_THREADS
@@ -4792,6 +4909,11 @@ os_rmdir_impl(PyObject *module, path_t *path, int dir_fd)
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_RMDIR, path->narrow, 0, -1, dir_fd, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
 #ifdef MS_WINDOWS
@@ -4870,6 +4992,9 @@ os_system_impl(PyObject *module, PyObject *command)
     const char *bytes = PyBytes_AsString(command);
 
     if (PySys_Audit("os.system", "(O)", command) < 0) {
+        return -1;
+    }
+    if (_PyAnotaSyscall_ObserveExec("os.system", "/bin/sh", NULL, -1) < 0) {
         return -1;
     }
 
@@ -4970,6 +5095,11 @@ os_unlink_impl(PyObject *module, path_t *path, int dir_fd)
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_REMOVE, path->narrow, 0, -1, dir_fd, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
@@ -5455,6 +5585,11 @@ os_utime_impl(PyObject *module, path_t *path, PyObject *times, PyObject *ns,
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_UTIME, path->narrow, path->fd != -1, path->fd, dir_fd, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
 #ifdef MS_WINDOWS
     Py_BEGIN_ALLOW_THREADS
@@ -5766,15 +5901,17 @@ os_execv_impl(PyObject *module, path_t *path, PyObject *argv)
         return NULL;
     }
 
-    if (_PyAnotaSyscall_Check("EXECV", path->object, "EXECVE", "PATH") < 0) {
-        free_string_array(argvlist, argc);
-        return NULL;
-    }
-
     if (PySys_Audit("os.exec", "OOO", path->object, argv, Py_None) < 0) {
         free_string_array(argvlist, argc);
         return NULL;
     }
+
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveExec("EXECV", path->narrow, NULL, -1) < 0) {
+        free_string_array(argvlist, argc);
+        return NULL;
+    }
+#endif
 
     _Py_BEGIN_SUPPRESS_IPH
 #ifdef HAVE_WEXECV
@@ -5847,13 +5984,16 @@ os_execve_impl(PyObject *module, path_t *path, PyObject *argv, PyObject *env)
     if (envlist == NULL)
         goto fail_0;
 
-    if (_PyAnotaSyscall_Check("EXECVE", path->object, "EXECVE", "PATH") < 0) {
-        goto fail_1;
-    }
-
     if (PySys_Audit("os.exec", "OOO", path->object, argv, env) < 0) {
         goto fail_1;
     }
+
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveExec("EXECVE", path->fd > -1 ? NULL : path->narrow,
+                                    NULL, path->fd) < 0) {
+        goto fail_1;
+    }
+#endif
 
     _Py_BEGIN_SUPPRESS_IPH
 #ifdef HAVE_FEXECVE
@@ -6228,6 +6368,11 @@ py_posix_spawn(int use_posix_spawnp, PyObject *module, path_t *path, PyObject *a
     attrp = &attr;
 
     if (PySys_Audit("os.posix_spawn", "OOO", path->object, argv, env) < 0) {
+        goto exit;
+    }
+
+    if (_PyAnotaSyscall_ObserveSpawnPath(use_posix_spawnp ? "posix_spawnp" : "posix_spawn",
+                                         path->narrow, use_posix_spawnp) < 0) {
         goto exit;
     }
 
@@ -7255,6 +7400,9 @@ os_openpty_impl(PyObject *module)
 /*[clinic end generated code: output=98841ce5ec9cef3c input=f3d99fd99e762907]*/
 {
     int master_fd = -1, slave_fd = -1;
+#ifndef MS_WINDOWS
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+#endif
 #ifndef HAVE_OPENPTY
     char * slave_name;
 #endif
@@ -7326,6 +7474,12 @@ os_openpty_impl(PyObject *module)
 #endif /* HAVE_CYGWIN */
 #endif /* HAVE_OPENPTY */
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_OpenedFd(master_fd, NULL, 0, 0, anota_epoch) < 0 ||
+        _PyAnotaSyscall_OpenedFd(slave_fd, NULL, 0, 0, anota_epoch) < 0) {
+        goto error;
+    }
+#endif
     return Py_BuildValue("(ii)", master_fd, slave_fd);
 
 posix_error:
@@ -7366,6 +7520,7 @@ os_forkpty_impl(PyObject *module)
     if (PySys_Audit("os.forkpty", NULL) < 0) {
         return NULL;
     }
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
     PyOS_BeforeFork();
     pid = forkpty(&master_fd, NULL, NULL, NULL);
     if (pid == 0) {
@@ -7377,6 +7532,10 @@ os_forkpty_impl(PyObject *module)
     }
     if (pid == -1)
         return posix_error();
+    if (pid != 0 && _PyAnotaSyscall_OpenedFd(master_fd, NULL, 0, 0, anota_epoch) < 0) {
+        close(master_fd);
+        return NULL;
+    }
     return Py_BuildValue("(Ni)", PyLong_FromPid(pid), master_fd);
 }
 #endif /* HAVE_FORKPTY */
@@ -8795,6 +8954,11 @@ os_symlink_impl(PyObject *module, path_t *src, path_t *dst,
                     dir_fd == DEFAULT_DIR_FD ? -1 : dir_fd) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs2(ANOTA_FS_SYMLINK, NULL, -1, dst->narrow, dir_fd) < 0) {
+        return NULL;
+    }
+#endif
 
 #ifdef MS_WINDOWS
 
@@ -9156,25 +9320,20 @@ os_open_impl(PyObject *module, path_t *path, int flags, int mode, int dir_fd)
     flags |= O_CLOEXEC;
 #endif
 
-    int accmode = flags & O_ACCMODE;
-    int need_read = (accmode == O_RDONLY) || (accmode == O_RDWR);
-    int need_write = (accmode == O_WRONLY) || (accmode == O_RDWR) ||
-                     (flags & (O_CREAT | O_TRUNC | O_APPEND));
-
-    if (need_read) {
-        if (_PyAnotaSyscall_Check("OPEN", path->object, "READ", "PATH") < 0) {
-            return -1;
-        }
-    }
-    if (need_write) {
-        if (_PyAnotaSyscall_Check("OPEN", path->object, "WRITE", "PATH") < 0) {
-            return -1;
-        }
-    }
 
     if (PySys_Audit("open", "OOi", path->object, Py_None, flags) < 0) {
         return -1;
     }
+#ifndef MS_WINDOWS
+    PyObject *anota_checked = NULL;
+    unsigned long anota_stamp = _PyAnotaSyscall_CheckStamp();
+    if (_PyAnotaSyscall_ObserveOpenPath("os.open", path->narrow, NULL,
+            dir_fd == DEFAULT_DIR_FD ? ANOTA_DIR_FD_CWD : dir_fd,
+            flags, mode, &anota_checked) < 0) {
+        return -1;
+    }
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+#endif
 
     _Py_BEGIN_SUPPRESS_IPH
     do {
@@ -9202,6 +9361,7 @@ os_open_impl(PyObject *module, path_t *path, int flags, int mode, int dir_fd)
 #ifdef HAVE_OPENAT
     if (openat_unavailable) {
         argument_unavailable_error(NULL, "dir_fd");
+        Py_XDECREF(anota_checked);
         return -1;
     }
 #endif
@@ -9209,19 +9369,44 @@ os_open_impl(PyObject *module, path_t *path, int flags, int mode, int dir_fd)
     if (fd < 0) {
         if (!async_err)
             PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, path->object);
+#ifndef MS_WINDOWS
+        Py_XDECREF(anota_checked);
+#endif
         return -1;
     }
 
 #ifndef MS_WINDOWS
     if (_Py_set_inheritable(fd, 0, atomic_flag_works) < 0) {
+        Py_XDECREF(anota_checked);
         close(fd);
         return -1;
     }
+    if (_PyAnotaSyscall_OpenedFd(fd, anota_checked, flags, anota_stamp, anota_epoch) < 0) {
+        Py_XDECREF(anota_checked);
+        close(fd);
+        return -1;
+    }
+    Py_XDECREF(anota_checked);
 #endif
 
     return fd;
 }
 
+
+#ifndef MS_WINDOWS
+static int
+anota_fdio_retry2(const char *api, const char *raw, int fd1, int w1, int fd2, int w2)
+{
+    if (PyErr_CheckSignals() < 0) return 1;
+    if (fd2 >= 0) {
+        return _PyAnotaSyscall_ObserveFdIO2(api, raw, fd1, fd2) < 0;
+    }
+    return _PyAnotaSyscall_ObserveFdIO(api, raw, fd1, w1) < 0;
+}
+#  define ANOTA_FDIO_RETRY(api, raw, fd, w) anota_fdio_retry2(api, raw, fd, w, -1, 0)
+#  define ANOTA_FDIO_RETRY2(api, raw, fd1, w1, fd2, w2) \
+       anota_fdio_retry2(api, raw, fd1, w1, fd2, w2)
+#endif
 
 /*[clinic input]
 os.close
@@ -9235,6 +9420,9 @@ static PyObject *
 os_close_impl(PyObject *module, int fd)
 /*[clinic end generated code: output=2fe4e93602822c14 input=2bc42451ca5c3223]*/
 {
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_ClosedFd(fd);
+#endif
     int res;
     /* We do not want to retry upon EINTR: see http://lwn.net/Articles/576478/
      * and http://linux.derkeiler.com/Mailing-Lists/Kernel/2005-09/3000.html
@@ -9245,6 +9433,9 @@ os_close_impl(PyObject *module, int fd)
     res = close(fd);
     _Py_END_SUPPRESS_IPH
     Py_END_ALLOW_THREADS
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_CloseDone(fd);
+#endif
     if (res < 0)
         return posix_error();
     Py_RETURN_NONE;
@@ -9264,9 +9455,15 @@ static PyObject *
 os_closerange_impl(PyObject *module, int fd_low, int fd_high)
 /*[clinic end generated code: output=0ce5c20fcda681c2 input=5855a3d053ebd4ec]*/
 {
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_ClosedFdRange(fd_low, fd_high - 1);
+#endif
     Py_BEGIN_ALLOW_THREADS
     _Py_closerange(fd_low, fd_high - 1);
     Py_END_ALLOW_THREADS
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_CloseRangeDone(fd_low, fd_high - 1);
+#endif
     Py_RETURN_NONE;
 }
 
@@ -9284,7 +9481,18 @@ static int
 os_dup_impl(PyObject *module, int fd)
 /*[clinic end generated code: output=486f4860636b2a9f input=6f10f7ea97f7852a]*/
 {
-    return _Py_dup(fd);
+#ifndef MS_WINDOWS
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+    unsigned long long anota_src = _PyAnotaSyscall_FdLifetime(fd);
+#endif
+    int res = _Py_dup(fd);
+#ifndef MS_WINDOWS
+    if (res >= 0 && _PyAnotaSyscall_DupFd(fd, res, anota_epoch, anota_src) < 0) {
+        close(res);
+        return -1;
+    }
+#endif
+    return res;
 }
 
 
@@ -9302,6 +9510,10 @@ os_dup2_impl(PyObject *module, int fd, int fd2, int inheritable)
 /*[clinic end generated code: output=bc059d34a73404d1 input=c3cddda8922b038d]*/
 {
     int res = 0;
+#ifndef MS_WINDOWS
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+    unsigned long long anota_src = _PyAnotaSyscall_FdLifetime(fd);
+#endif
 #if defined(HAVE_DUP3) && \
     !(defined(HAVE_FCNTL_H) && defined(F_DUP2FD_CLOEXEC))
     /* dup3() is available on Linux 2.6.27+ and glibc 2.9 */
@@ -9380,6 +9592,12 @@ os_dup2_impl(PyObject *module, int fd, int fd2, int inheritable)
 
 #endif
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_DupFd(fd, fd2, anota_epoch, anota_src) < 0) {
+        close(fd2);
+        return -1;
+    }
+#endif
     return res;
 }
 
@@ -9494,7 +9712,11 @@ os_read_impl(PyObject *module, int fd, Py_ssize_t length)
     if (buffer == NULL)
         return NULL;
 
+#ifndef MS_WINDOWS
+    n = _PyAnota_Read(fd, PyBytes_AS_STRING(buffer), length, "os.read", "READ");
+#else
     n = _Py_read(fd, PyBytes_AS_STRING(buffer), length);
+#endif
     if (n == -1) {
         Py_DECREF(buffer);
         return NULL;
@@ -9605,11 +9827,18 @@ os_readv_impl(PyObject *module, int fd, PyObject *buffers)
     if (iov_setup(&iov, &buf, buffers, cnt, PyBUF_WRITABLE) < 0)
         return -1;
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFdIO("os.readv", "READV", fd, 0) < 0) {
+        iov_cleanup(iov, buf, cnt);
+        return -1;
+    }
+#endif
     do {
         Py_BEGIN_ALLOW_THREADS
         n = readv(fd, iov, cnt);
         Py_END_ALLOW_THREADS
-    } while (n < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (n < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.readv", "READV", fd, 0)));
 
     iov_cleanup(iov, buf, cnt);
     if (n < 0) {
@@ -9653,6 +9882,12 @@ os_pread_impl(PyObject *module, int fd, Py_ssize_t length, Py_off_t offset)
     buffer = PyBytes_FromStringAndSize((char *)NULL, length);
     if (buffer == NULL)
         return NULL;
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFdIO("os.pread", "PREAD64", fd, 0) < 0) {
+        Py_DECREF(buffer);
+        return NULL;
+    }
+#endif
 
     do {
         Py_BEGIN_ALLOW_THREADS
@@ -9660,7 +9895,8 @@ os_pread_impl(PyObject *module, int fd, Py_ssize_t length, Py_off_t offset)
         n = pread(fd, PyBytes_AS_STRING(buffer), length, offset);
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
-    } while (n < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (n < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.pread", "PREAD64", fd, 0)));
 
     if (n < 0) {
         Py_DECREF(buffer);
@@ -9730,6 +9966,17 @@ os_preadv_impl(PyObject *module, int fd, PyObject *buffers, Py_off_t offset,
     if (iov_setup(&iov, &buf, buffers, cnt, PyBUF_WRITABLE) < 0) {
         return -1;
     }
+#ifndef MS_WINDOWS
+#ifdef HAVE_PREADV2
+#  define ANOTA_PREADV "PREADV2"
+#else
+#  define ANOTA_PREADV "PREADV"
+#endif
+    if (_PyAnotaSyscall_ObserveFdIO("os.preadv", ANOTA_PREADV, fd, 0) < 0) {
+        iov_cleanup(iov, buf, cnt);
+        return -1;
+    }
+#endif
 #ifdef HAVE_PREADV2
     do {
         Py_BEGIN_ALLOW_THREADS
@@ -9737,7 +9984,8 @@ os_preadv_impl(PyObject *module, int fd, PyObject *buffers, Py_off_t offset,
         n = preadv2(fd, iov, cnt, offset, flags);
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
-    } while (n < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (n < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.preadv", ANOTA_PREADV, fd, 0)));
 #else
     do {
 #ifdef __APPLE__
@@ -9753,7 +10001,8 @@ os_preadv_impl(PyObject *module, int fd, PyObject *buffers, Py_off_t offset,
         n = preadv(fd, iov, cnt, offset);
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
-    } while (n < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (n < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.preadv", ANOTA_PREADV, fd, 0)));
 
 #ifdef __APPLE__
 #pragma clang diagnostic pop
@@ -9788,7 +10037,12 @@ static Py_ssize_t
 os_write_impl(PyObject *module, int fd, Py_buffer *data)
 /*[clinic end generated code: output=e4ef5bc904b58ef9 input=3207e28963234f3c]*/
 {
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_TOCTOU_WRITE(fd, data->obj);
+    return _PyAnota_Write(fd, data->buf, data->len, "os.write", "WRITE");
+#else
     return _Py_write(fd, data->buf, data->len);
+#endif
 }
 
 #ifdef HAVE_SENDFILE
@@ -9963,11 +10217,17 @@ done:
 #else
 #ifdef __linux__
     if (offobj == Py_None) {
+#ifndef MS_WINDOWS
+        if (_PyAnotaSyscall_ObserveFdIO2("os.sendfile", "SENDFILE", in_fd, out_fd) < 0) {
+            return NULL;
+        }
+#endif
         do {
             Py_BEGIN_ALLOW_THREADS
             ret = sendfile(out_fd, in_fd, NULL, count);
             Py_END_ALLOW_THREADS
-        } while (ret < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+        } while (ret < 0 && errno == EINTR &&
+                 !(async_err = ANOTA_FDIO_RETRY2("os.sendfile", "SENDFILE", in_fd, 0, out_fd, 1)));
         if (ret < 0)
             return (!async_err) ? posix_error() : NULL;
         return Py_BuildValue("n", ret);
@@ -10003,6 +10263,11 @@ done:
     off_t original_offset = offset;
 #endif
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFdIO2("os.sendfile", "SENDFILE", in_fd, out_fd) < 0) {
+        return NULL;
+    }
+#endif
     do {
         Py_BEGIN_ALLOW_THREADS
         ret = sendfile(out_fd, in_fd, &offset, count);
@@ -10014,7 +10279,8 @@ done:
         }
 #endif
         Py_END_ALLOW_THREADS
-    } while (ret < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (ret < 0 && errno == EINTR &&
+                 !(async_err = ANOTA_FDIO_RETRY2("os.sendfile", "SENDFILE", in_fd, 0, out_fd, 1)));
     if (ret < 0)
         return (!async_err) ? posix_error() : NULL;
     return Py_BuildValue("n", ret);
@@ -10252,6 +10518,9 @@ os_writev_impl(PyObject *module, int fd, PyObject *buffers)
             "writev() arg 2 must be a sequence");
         return -1;
     }
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_TOCTOU_WRITE(fd, buffers);
+#endif
     cnt = PySequence_Size(buffers);
     if (cnt < 0)
         return -1;
@@ -10260,11 +10529,18 @@ os_writev_impl(PyObject *module, int fd, PyObject *buffers)
         return -1;
     }
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFdIO("os.writev", "WRITEV", fd, 1) < 0) {
+        iov_cleanup(iov, buf, cnt);
+        return -1;
+    }
+#endif
     do {
         Py_BEGIN_ALLOW_THREADS
         result = writev(fd, iov, cnt);
         Py_END_ALLOW_THREADS
-    } while (result < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (result < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.writev", "WRITEV", fd, 1)));
 
     iov_cleanup(iov, buf, cnt);
     if (result < 0 && !async_err)
@@ -10295,6 +10571,12 @@ static Py_ssize_t
 os_pwrite_impl(PyObject *module, int fd, Py_buffer *buffer, Py_off_t offset)
 /*[clinic end generated code: output=c74da630758ee925 input=19903f1b3dd26377]*/
 {
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_TOCTOU_WRITE(fd, buffer->obj);
+    if (_PyAnotaSyscall_ObserveFdIO("os.pwrite", "PWRITE64", fd, 1) < 0) {
+        return -1;
+    }
+#endif
     Py_ssize_t size;
     int async_err = 0;
 
@@ -10304,7 +10586,8 @@ os_pwrite_impl(PyObject *module, int fd, Py_buffer *buffer, Py_off_t offset)
         size = pwrite(fd, buffer->buf, (size_t)buffer->len, offset);
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
-    } while (size < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (size < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.pwrite", "PWRITE64", fd, 1)));
 
     if (size < 0 && !async_err)
         posix_error();
@@ -10372,6 +10655,17 @@ os_pwritev_impl(PyObject *module, int fd, PyObject *buffers, Py_off_t offset,
     if (iov_setup(&iov, &buf, buffers, cnt, PyBUF_SIMPLE) < 0) {
         return -1;
     }
+#ifndef MS_WINDOWS
+#ifdef HAVE_PWRITEV2
+#  define ANOTA_PWRITEV "PWRITEV2"
+#else
+#  define ANOTA_PWRITEV "PWRITEV"
+#endif
+    if (_PyAnotaSyscall_ObserveFdIO("os.pwritev", ANOTA_PWRITEV, fd, 1) < 0) {
+        iov_cleanup(iov, buf, cnt);
+        return -1;
+    }
+#endif
 #ifdef HAVE_PWRITEV2
     do {
         Py_BEGIN_ALLOW_THREADS
@@ -10379,7 +10673,8 @@ os_pwritev_impl(PyObject *module, int fd, PyObject *buffers, Py_off_t offset,
         result = pwritev2(fd, iov, cnt, offset, flags);
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
-    } while (result < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (result < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.pwritev", ANOTA_PWRITEV, fd, 1)));
 #else
 
 #ifdef __APPLE__
@@ -10396,7 +10691,8 @@ os_pwritev_impl(PyObject *module, int fd, PyObject *buffers, Py_off_t offset,
         result = pwritev(fd, iov, cnt, offset);
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
-    } while (result < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (result < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY("os.pwritev", ANOTA_PWRITEV, fd, 1)));
 
 #ifdef __APPLE__
 #pragma clang diagnostic pop
@@ -10471,11 +10767,17 @@ os_copy_file_range_impl(PyObject *module, int src, int dst, Py_ssize_t count,
         p_offset_dst = &offset_dst_val;
     }
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFdIO2("os.copy_file_range", "COPY_FILE_RANGE", src, dst) < 0) {
+        return NULL;
+    }
+#endif
     do {
         Py_BEGIN_ALLOW_THREADS
         ret = copy_file_range(src, p_offset_src, dst, p_offset_dst, count, flags);
         Py_END_ALLOW_THREADS
-    } while (ret < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (ret < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY2("os.copy_file_range", "COPY_FILE_RANGE", src, 0, dst, 1)));
 
     if (ret < 0) {
         return (!async_err) ? posix_error() : NULL;
@@ -10540,11 +10842,17 @@ os_splice_impl(PyObject *module, int src, int dst, Py_ssize_t count,
         p_offset_dst = &offset_dst_val;
     }
 
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFdIO2("os.splice", "SPLICE", src, dst) < 0) {
+        return NULL;
+    }
+#endif
     do {
         Py_BEGIN_ALLOW_THREADS
         ret = splice(src, p_offset_src, dst, p_offset_dst, count, flags);
         Py_END_ALLOW_THREADS
-    } while (ret < 0 && errno == EINTR && !(async_err = PyErr_CheckSignals()));
+    } while (ret < 0 && errno == EINTR &&
+             !(async_err = ANOTA_FDIO_RETRY2("os.splice", "SPLICE", src, 0, dst, 1)));
 
     if (ret < 0) {
         return (!async_err) ? posix_error() : NULL;
@@ -10756,6 +11064,11 @@ os_ftruncate_impl(PyObject *module, int fd, Py_off_t length)
     if (PySys_Audit("os.truncate", "in", fd, length) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_TRUNCATE, NULL, 1, fd, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     do {
         Py_BEGIN_ALLOW_THREADS
@@ -10768,7 +11081,11 @@ os_ftruncate_impl(PyObject *module, int fd, Py_off_t length)
         _Py_END_SUPPRESS_IPH
         Py_END_ALLOW_THREADS
     } while (result != 0 && errno == EINTR &&
-             !(async_err = PyErr_CheckSignals()));
+             !(async_err = (PyErr_CheckSignals() < 0
+#ifndef MS_WINDOWS
+                            || _PyAnotaSyscall_ObserveFs(ANOTA_FS_TRUNCATE, NULL, 1, fd, -1, 0, 0) < 0
+#endif
+                            )));
     if (result != 0)
         return (!async_err) ? posix_error() : NULL;
     Py_RETURN_NONE;
@@ -10803,6 +11120,11 @@ os_truncate_impl(PyObject *module, path_t *path, Py_off_t length)
     if (PySys_Audit("os.truncate", "On", path->object, length) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_TRUNCATE, path->narrow, 0, -1, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
@@ -12867,6 +13189,11 @@ os_setxattr_impl(PyObject *module, path_t *path, path_t *attribute,
                     value->buf, value->len, flags) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_SETXATTR, path->narrow, path->fd != -1, path->fd, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS;
     if (path->fd > -1)
@@ -12919,6 +13246,11 @@ os_removexattr_impl(PyObject *module, path_t *path, path_t *attribute,
     if (PySys_Audit("os.removexattr", "OO", path->object, attribute->object) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_REMOVEXATTR, path->narrow, path->fd != -1, path->fd, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS;
     if (path->fd > -1)
@@ -13139,6 +13471,9 @@ os_eventfd_read_impl(PyObject *module, int fd)
 {
     eventfd_t value;
     int result;
+    if (_PyAnotaSyscall_ObserveFdIO("os.eventfd_read", "READ", fd, 0) < 0) {
+        return NULL;
+    }
     Py_BEGIN_ALLOW_THREADS
     result = eventfd_read(fd, &value);
     Py_END_ALLOW_THREADS
@@ -13162,6 +13497,9 @@ os_eventfd_write_impl(PyObject *module, int fd, unsigned long long value)
 /*[clinic end generated code: output=bebd9040bbf987f5 input=156de8555be5a949]*/
 {
     int result;
+    if (_PyAnotaSyscall_ObserveFdIO("os.eventfd_write", "WRITE", fd, 1) < 0) {
+        return NULL;
+    }
     Py_BEGIN_ALLOW_THREADS
     result = eventfd_write(fd, value);
     Py_END_ALLOW_THREADS
@@ -14330,6 +14668,11 @@ os_scandir_impl(PyObject *module, path_t *path)
                     path->object ? path->object : Py_None) < 0) {
         return NULL;
     }
+#ifndef MS_WINDOWS
+    if (_PyAnotaSyscall_ObserveFs(ANOTA_FS_SCANDIR, path->narrow, path->fd != -1, path->fd, -1, 0, 0) < 0) {
+        return NULL;
+    }
+#endif
 
     PyObject *ScandirIteratorType = get_posix_state(module)->ScandirIteratorType;
     iterator = PyObject_New(ScandirIterator, (PyTypeObject *)ScandirIteratorType);
@@ -15728,6 +16071,19 @@ posixmodule_exec(PyObject *m)
     Py_XINCREF(v);
     if (v == NULL || PyModule_AddObject(m, "environ", v) != 0)
         return -1;
+#ifndef MS_WINDOWS
+    {
+        _posixstate *st = get_posix_state(m);
+        st->anota_environ_inherited = PyDict_Copy(v);
+        if (st->anota_environ_inherited == NULL) {
+            PyErr_Clear();
+        }
+        else {
+            Py_INCREF(v);
+            st->anota_environ = v;
+        }
+    }
+#endif
     Py_DECREF(v);
 
     if (all_ins(m))

@@ -376,81 +376,90 @@ remove_unusable_flags(PyObject *m)
 
 #include <stddef.h>
 
-#define ANOTA_HOST_KIND_DOMAIN "DOMAIN"
-#define ANOTA_HOST_KIND_IP "IP"
-
-static PyObject *
-anota_socket_extract_host(PyObject *address)
+static int
+anota_socket_check_address(const char *api, const char *const *raw,
+                           PyObject *address, const struct sockaddr *addr)
 {
-    if (address == NULL) {
-        return NULL;
+    if (!_PyAnotaSyscall_Active()) {
+        return 0;
     }
-    if (PyTuple_Check(address) && PyTuple_GET_SIZE(address) > 0) {
-        PyObject *host = PyTuple_GET_ITEM(address, 0);
-        if (PyUnicode_Check(host)) {
-            Py_INCREF(host);
-            return host;
-        }
+    char ip[INET6_ADDRSTRLEN + 1];
+    const char *ip_text = NULL;
+    int has_ip = 0;
+    if (addr->sa_family == AF_INET) {
+        const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
+        ip_text = inet_ntop(AF_INET, &in->sin_addr, ip, sizeof(ip));
+        has_ip = 1;
     }
-    else if (PyUnicode_Check(address)) {
-        Py_INCREF(address);
-        return address;
+#ifdef ENABLE_IPV6
+    else if (addr->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
+        ip_text = inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof(ip));
+        has_ip = 1;
     }
-    return NULL;
+#endif
+    PyObject *host = NULL;
+    if (PyTuple_Check(address) && PyTuple_GET_SIZE(address) > 0 &&
+        PyUnicode_Check(PyTuple_GET_ITEM(address, 0))) {
+        host = PyTuple_GET_ITEM(address, 0);
+    }
+    _PyAnotaObservation obs = {.api = api, .raw = raw, .groups = ANOTA_ROLE_NETWORK,
+                               .noperands = has_ip ? 1 : 0};
+    obs.operand[0] = (_PyAnotaOperand){
+        .type = ANOTA_OPERAND_ADDRESS, .roles = ANOTA_ROLE_NETWORK,
+        .value = host, .ip = ip_text, .dir_fd = ANOTA_DIR_FD_CWD, .mode = -1,
+    };
+    return _PyAnotaSyscall_Observe(&obs);
+}
+
+static const char *const anota_connect_raw[] = {"CONNECT", NULL};
+static const char *const anota_bind_raw[] = {"BIND", NULL};
+static const char *const anota_socket_raw[] = {"SOCKET", NULL};
+static const char *const anota_sendto_raw[] = {"SENDTO", NULL};
+static const char *const anota_sendmsg_raw[] = {"SENDMSG", NULL};
+
+static int
+anota_socket_check_peer(PySocketSockObject *s, const char *api, const char *const *raw)
+{
+    if (!_PyAnotaSyscall_Active()) {
+        return 0;
+    }
+    sock_addr_t peer;
+    socklen_t len = sizeof(peer);
+    memset(&peer, 0, sizeof(peer));
+    if (getpeername(s->sock_fd, &peer.sa, &len) < 0) {
+        peer.sa.sa_family = AF_UNSPEC;
+    }
+    return anota_socket_check_address(api, raw, Py_None, &peer.sa);
 }
 
 static int
-anota_socket_is_ip_literal(PyObject *host)
+anota_socket_check_destination(PySocketSockObject *s, const char *api,
+                               const char *const *raw, PyObject *address,
+                               const struct sockaddr *addr)
 {
-    Py_ssize_t len;
-    const char *text = PyUnicode_AsUTF8AndSize(host, &len);
-    if (text == NULL) {
-        return -1;
-    }
-    if (len == 0) {
+    if (!_PyAnotaSyscall_Active()) {
         return 0;
     }
-    int has_digit = 0;
-    for (Py_ssize_t i = 0; i < len; i++) {
-        char ch = text[i];
-        if (ch >= '0' && ch <= '9') {
-            has_digit = 1;
-            continue;
-        }
-        if (ch == '.' || ch == ':') {
-            continue;
-        }
-        if ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
-            continue;
-        }
-        return 0;
+    int type = 0;
+    socklen_t tl = sizeof(type);
+    int known = getsockopt(s->sock_fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0;
+    int stream = known && (type == SOCK_STREAM
+#ifdef SOCK_SEQPACKET
+                           || type == SOCK_SEQPACKET
+#endif
+                          );
+    sock_addr_t peer;
+    socklen_t pl = sizeof(peer);
+    int connected = getpeername(s->sock_fd, &peer.sa, &pl) == 0;
+    if (known && stream && connected) {
+        return anota_socket_check_peer(s, api, raw);
     }
-    return has_digit;
-}
-
-static int
-anota_socket_check_address(const char *syscall_name,
-                           const char *operation,
-                           PyObject *address)
-{
-    PyObject *host = anota_socket_extract_host(address);
-    if (host == NULL) {
-        if (PyErr_Occurred()) {
-            return -1;
-        }
-        return 0;
-    }
-
-    int ip_literal = anota_socket_is_ip_literal(host);
-    if (ip_literal < 0) {
-        Py_DECREF(host);
+    if (anota_socket_check_address(api, raw, address, addr) < 0) {
         return -1;
     }
-    const char *kind = ip_literal ? ANOTA_HOST_KIND_IP : ANOTA_HOST_KIND_DOMAIN;
-    int rc = _PyAnotaSyscall_Check(syscall_name, host, operation, kind);
-    Py_DECREF(host);
-    if (rc < 0) {
-        return -1;
+    if (!known) {
+        return anota_socket_check_peer(s, api, raw);
     }
     return 0;
 }
@@ -3196,11 +3205,11 @@ sock_bind(PySocketSockObject *s, PyObject *addro)
         return NULL;
     }
 
-    if (anota_socket_check_address("bind", "BIND", addro) < 0) {
-        return NULL;
-    }
 
     if (PySys_Audit("socket.bind", "OO", s, addro) < 0) {
+        return NULL;
+    }
+    if (anota_socket_check_address("bind", anota_bind_raw, addro, SAS2SA(&addrbuf)) < 0) {
         return NULL;
     }
 
@@ -3238,9 +3247,15 @@ sock_close(PySocketSockObject *s, PyObject *Py_UNUSED(ignored))
            http://lwn.net/Articles/576478/ and
            http://linux.derkeiler.com/Mailing-Lists/Kernel/2005-09/3000.html
            for more details. */
+#ifndef MS_WINDOWS
+        _PyAnotaSyscall_ClosedFd(fd);
+#endif
         Py_BEGIN_ALLOW_THREADS
         res = SOCKETCLOSE(fd);
         Py_END_ALLOW_THREADS
+#ifndef MS_WINDOWS
+        _PyAnotaSyscall_CloseDone(fd);
+#endif
         /* bpo-30319: The peer can already have closed the connection.
            Python ignores ECONNRESET on close(). */
         if (res < 0 && errno != ECONNRESET) {
@@ -3370,11 +3385,12 @@ sock_connect(PySocketSockObject *s, PyObject *addro)
         return NULL;
     }
 
-    if (anota_socket_check_address("connect", "CONNECT", addro) < 0) {
-        return NULL;
-    }
 
     if (PySys_Audit("socket.connect", "OO", s, addro) < 0) {
+        return NULL;
+    }
+    if (anota_socket_check_address("connect", anota_connect_raw, addro,
+                                   SAS2SA(&addrbuf)) < 0) {
         return NULL;
     }
 
@@ -3405,11 +3421,12 @@ sock_connect_ex(PySocketSockObject *s, PyObject *addro)
         return NULL;
     }
 
-    if (anota_socket_check_address("connect", "CONNECT", addro) < 0) {
-        return NULL;
-    }
 
     if (PySys_Audit("socket.connect", "OO", s, addro) < 0) {
+        return NULL;
+    }
+    if (anota_socket_check_address("connect", anota_connect_raw, addro,
+                                   SAS2SA(&addrbuf)) < 0) {
         return NULL;
     }
 
@@ -3959,8 +3976,28 @@ sock_recvmsg_guts(PySocketSockObject *s, struct iovec *iov, int iovlen,
 
     ctx.msg = &msg;
     ctx.flags = flags;
+#if !defined(MS_WINDOWS) && defined(SCM_RIGHTS)
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+#endif
     if (sock_call(s, 0, sock_recvmsg_impl, &ctx) < 0)
         goto finally;
+#if !defined(MS_WINDOWS) && defined(SCM_RIGHTS)
+    for (cmsgh = ((msg.msg_controllen > 0) ? CMSG_FIRSTHDR(&msg) : NULL);
+         cmsgh != NULL; cmsgh = CMSG_NXTHDR(&msg, cmsgh)) {
+        if (get_cmsg_data_len(&msg, cmsgh, &cmsgdatalen) < 0)
+            break;
+        if (cmsgh->cmsg_level == SOL_SOCKET && cmsgh->cmsg_type == SCM_RIGHTS) {
+            size_t numfds = cmsgdatalen / sizeof(int);
+            int rfd;
+            for (size_t k = 0; k < numfds; k++) {
+                memcpy(&rfd, (char *)CMSG_DATA(cmsgh) + k * sizeof(int), sizeof(int));
+                if (_PyAnotaSyscall_OpenedFd(rfd, NULL, 0, 0, anota_epoch) < 0) {
+                    goto err_closefds;
+                }
+            }
+        }
+    }
+#endif
 
     /* Make list of (level, type, data) tuples from control messages. */
     if ((cmsg_list = PyList_New(0)) == NULL)
@@ -4244,6 +4281,11 @@ sock_send(PySocketSockObject *s, PyObject *args)
     if (!PyArg_ParseTuple(args, "y*|i:send", &pbuf, &flags))
         return NULL;
 
+    if (anota_socket_check_peer(s, "send", anota_sendto_raw) < 0) {
+        PyBuffer_Release(&pbuf);
+        return NULL;
+    }
+
     if (!IS_SELECTABLE(s)) {
         PyBuffer_Release(&pbuf);
         return select_error();
@@ -4286,6 +4328,11 @@ sock_sendall(PySocketSockObject *s, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "y*|i:sendall", &pbuf, &flags))
         return NULL;
+
+    if (anota_socket_check_peer(s, "sendall", anota_sendto_raw) < 0) {
+        PyBuffer_Release(&pbuf);
+        return NULL;
+    }
     buf = pbuf.buf;
     len = pbuf.len;
 
@@ -4417,6 +4464,11 @@ sock_sendto(PySocketSockObject *s, PyObject *args)
     }
 
     if (PySys_Audit("socket.sendto", "OO", s, addro) < 0) {
+        return NULL;
+    }
+    if (anota_socket_check_destination(s, "sendto", anota_sendto_raw, addro,
+                                       SAS2SA(&addrbuf)) < 0) {
+        PyBuffer_Release(&pbuf);
         return NULL;
     }
 
@@ -4679,6 +4731,16 @@ sock_sendmsg(PySocketSockObject *s, PyObject *args)
     /* Make the system call. */
     if (!IS_SELECTABLE(s)) {
         select_error();
+        goto finally;
+    }
+
+    if (addr_arg != NULL && addr_arg != Py_None) {
+        if (anota_socket_check_destination(s, "sendmsg", anota_sendmsg_raw, addr_arg,
+                                           SAS2SA(&addrbuf)) < 0) {
+            goto finally;
+        }
+    }
+    else if (anota_socket_check_peer(s, "sendmsg", anota_sendmsg_raw) < 0) {
         goto finally;
     }
 
@@ -5114,9 +5176,15 @@ sock_finalize(PySocketSockObject *s)
         s->sock_fd = INVALID_SOCKET;
 
         /* We do not want to retry upon EINTR: see sock_close() */
+#ifndef MS_WINDOWS
+        _PyAnotaSyscall_ClosedFd(fd);
+#endif
         Py_BEGIN_ALLOW_THREADS
         (void) SOCKETCLOSE(fd);
         Py_END_ALLOW_THREADS
+#ifndef MS_WINDOWS
+        _PyAnotaSyscall_CloseDone(fd);
+#endif
     }
 
     /* Restore the saved exception. */
@@ -5335,15 +5403,27 @@ sock_initobj(PyObject *self, PyObject *args, PyObject *kwds)
             proto = 0;
         }
 
-        PyObject *proto_value = PyLong_FromLong(proto);
-        if (proto_value == NULL) {
-            return -1;
-        }
-        int proto_check = _PyAnotaSyscall_Check(
-            "socket", proto_value, "SOCKET", "PROTOCOL");
-        Py_DECREF(proto_value);
-        if (proto_check < 0) {
-            return -1;
+        if (_PyAnotaSyscall_Active()) {
+            long anota_proto = -1;
+            if (family == AF_INET
+#ifdef ENABLE_IPV6
+                || family == AF_INET6
+#endif
+               ) {
+                int base = type & 0xf;
+                anota_proto = proto != 0 ? proto
+                    : base == SOCK_STREAM ? 6 : base == SOCK_DGRAM ? 17 : -1;
+            }
+            _PyAnotaObservation obs = {.api = "socket", .raw = anota_socket_raw,
+                                       .groups = ANOTA_ROLE_NETWORK,
+                                       .noperands = anota_proto >= 0 ? 1 : 0};
+            obs.operand[0] = (_PyAnotaOperand){
+                .type = ANOTA_OPERAND_PROTOCOL, .roles = ANOTA_ROLE_NETWORK,
+                .number = anota_proto, .dir_fd = ANOTA_DIR_FD_CWD, .mode = -1,
+            };
+            if (_PyAnotaSyscall_Observe(&obs) < 0) {
+                return -1;
+            }
         }
 #ifdef MS_WINDOWS
         /* Windows implementation */
@@ -6038,9 +6118,15 @@ socket_close(PyObject *self, PyObject *fdobj)
     fd = PyLong_AsSocket_t(fdobj);
     if (fd == (SOCKET_T)(-1) && PyErr_Occurred())
         return NULL;
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_ClosedFd((int)fd);
+#endif
     Py_BEGIN_ALLOW_THREADS
     res = SOCKETCLOSE(fd);
     Py_END_ALLOW_THREADS
+#ifndef MS_WINDOWS
+    _PyAnotaSyscall_CloseDone((int)fd);
+#endif
     /* bpo-30319: The peer can already have closed the connection.
        Python ignores ECONNRESET on close(). */
     if (res < 0 && !CHECK_ERRNO(ECONNRESET)) {
@@ -6088,9 +6174,15 @@ socket_dup(PyObject *self, PyObject *fdobj)
     }
 #else
     /* On UNIX, dup can be used to duplicate the file descriptor of a socket */
+    unsigned long long anota_epoch = _PyAnotaSyscall_FdEpoch();
+    unsigned long long anota_src = _PyAnotaSyscall_FdLifetime((int)fd);
     newfd = _Py_dup(fd);
     if (newfd == INVALID_SOCKET)
         return NULL;
+    if (_PyAnotaSyscall_DupFd((int)fd, (int)newfd, anota_epoch, anota_src) < 0) {
+        SOCKETCLOSE(newfd);
+        return NULL;
+    }
 #endif
 
     newfdobj = PyLong_FromSocket_t(newfd);

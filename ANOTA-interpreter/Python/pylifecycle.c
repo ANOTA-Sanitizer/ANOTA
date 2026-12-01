@@ -13,6 +13,8 @@
 #include "pycore_pylifecycle.h"   // _PyErr_Print()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
 #include "pycore_sysmodule.h"     // _PySys_ClearAuditHooks()
+#include "anota_taint.h"
+#include "anota_syscall.h"
 #include "pycore_traceback.h"     // _Py_DumpTracebackThreads()
 
 #include <locale.h>               // setlocale()
@@ -1145,6 +1147,8 @@ init_interp_main(PyThreadState *tstate)
         }
 
         interp->runtime->initialized = 1;
+
+        _PyAnotaSyscall_StartupSession();
     }
 
     if (config->site_import) {
@@ -1842,6 +1846,8 @@ Py_FinalizeEx(void)
 
     finalize_interp_clear(tstate);
     finalize_interp_delete(tstate->interp);
+    _PyAnotaLabel_Fini();
+    _PyAnotaTaint_Fini();
 
 #ifdef Py_TRACE_REFS
     /* Display addresses (& refcnts) of all objects still alive.

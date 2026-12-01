@@ -1,6 +1,7 @@
 /* Abstract Object Interface (many thanks to Jim Fulton) */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
 #include "pycore_ceval.h"         // _Py_EnterRecursiveCall()
 #include "pycore_object.h"        // _Py_CheckSlotResult()
@@ -146,8 +147,49 @@ PyObject_LengthHint(PyObject *o, Py_ssize_t defaultvalue)
     return res;
 }
 
+static PyObject *
+object_getitem_impl(PyObject *o, PyObject *key);
+
+static inline int
+anota_item_checked_by_container(PyObject *o)
+{
+    PyMappingMethods *m = Py_TYPE(o)->tp_as_mapping;
+    return m != NULL &&
+           (m->mp_subscript == PyDict_Type.tp_as_mapping->mp_subscript ||
+            m->mp_subscript == PyList_Type.tp_as_mapping->mp_subscript ||
+            m->mp_subscript == PyTuple_Type.tp_as_mapping->mp_subscript);
+}
+
+static inline int
+anota_store_checked_by_container(PyObject *o)
+{
+    PyMappingMethods *m = Py_TYPE(o)->tp_as_mapping;
+    return m != NULL &&
+           (m->mp_ass_subscript == PyDict_Type.tp_as_mapping->mp_ass_subscript ||
+            m->mp_ass_subscript == PyList_Type.tp_as_mapping->mp_ass_subscript);
+}
+
 PyObject *
 PyObject_GetItem(PyObject *o, PyObject *key)
+{
+    PyObject *item;
+    if (o != NULL && key != NULL && _PyAnota_WatchActive &&
+        !anota_item_checked_by_container(o) &&
+        _PyAnota_CheckReadItem(NULL, o, key) < 0) {
+        return NULL;
+    }
+    item = object_getitem_impl(o, key);
+    if (item != NULL && _PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+        !anota_item_checked_by_container(o) &&
+        _PyAnota_WatchCheckResult(item) < 0) {
+        Py_DECREF(item);
+        return NULL;
+    }
+    return item;
+}
+
+static PyObject *
+object_getitem_impl(PyObject *o, PyObject *key)
 {
     if (o == NULL || key == NULL) {
         return null_error();
@@ -204,6 +246,10 @@ PyObject_SetItem(PyObject *o, PyObject *key, PyObject *value)
         null_error();
         return -1;
     }
+    if (_PyAnota_WatchActive && !anota_store_checked_by_container(o) &&
+        _PyAnota_CheckWriteItem(NULL, o, key) < 0) {
+        return -1;
+    }
 
     PyMappingMethods *m = Py_TYPE(o)->tp_as_mapping;
     if (m && m->mp_ass_subscript) {
@@ -236,6 +282,10 @@ PyObject_DelItem(PyObject *o, PyObject *key)
 {
     if (o == NULL || key == NULL) {
         null_error();
+        return -1;
+    }
+    if (_PyAnota_WatchActive && !anota_store_checked_by_container(o) &&
+        _PyAnota_CheckWriteItem(NULL, o, key) < 0) {
         return -1;
     }
 
@@ -1896,6 +1946,12 @@ PySequence_GetItem(PyObject *s, Py_ssize_t i)
                 i += l;
             }
         }
+        if (_PyAnota_WatchActive &&
+            m->sq_item != PyList_Type.tp_as_sequence->sq_item &&
+            m->sq_item != PyTuple_Type.tp_as_sequence->sq_item &&
+            _PyAnota_WatchCheckSeqIndex(s, i, _PyAnota_WATCH_R) < 0) {
+            return NULL;
+        }
         PyObject *res = m->sq_item(s, i);
         assert(_Py_CheckSlotResult(s, "__getitem__", res != NULL));
         return res;
@@ -1949,6 +2005,11 @@ PySequence_SetItem(PyObject *s, Py_ssize_t i, PyObject *o)
                 i += l;
             }
         }
+        if (_PyAnota_WatchActive &&
+            m->sq_ass_item != PyList_Type.tp_as_sequence->sq_ass_item &&
+            _PyAnota_WatchCheckSeqIndex(s, i, _PyAnota_WATCH_W) < 0) {
+            return -1;
+        }
         int res = m->sq_ass_item(s, i, o);
         assert(_Py_CheckSlotResult(s, "__setitem__", res >= 0));
         return res;
@@ -1981,6 +2042,11 @@ PySequence_DelItem(PyObject *s, Py_ssize_t i)
                 }
                 i += l;
             }
+        }
+        if (_PyAnota_WatchActive &&
+            m->sq_ass_item != PyList_Type.tp_as_sequence->sq_ass_item &&
+            _PyAnota_WatchCheckSeqIndex(s, i, _PyAnota_WATCH_W) < 0) {
+            return -1;
         }
         int res = m->sq_ass_item(s, i, (PyObject *)NULL);
         assert(_Py_CheckSlotResult(s, "__delitem__", res >= 0));
@@ -2158,6 +2224,9 @@ PySequence_Fast(PyObject *v, const char *m)
     }
 
     if (PyList_CheckExact(v) || PyTuple_CheckExact(v)) {
+        if (_PyAnota_CheckAllMembers(v, 0) < 0) {
+            return NULL;
+        }
         Py_INCREF(v);
         return v;
     }

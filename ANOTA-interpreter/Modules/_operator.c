@@ -1,4 +1,5 @@
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #include "clinic/_operator.c.h"
 
@@ -1045,7 +1046,8 @@ itemgetter_call(itemgetterobject *ig, PyObject *args, PyObject *kw)
     if (nitems == 1) {
         if (ig->index >= 0
             && PyTuple_CheckExact(obj)
-            && ig->index < PyTuple_GET_SIZE(obj))
+            && ig->index < PyTuple_GET_SIZE(obj)
+            && !_PyAnota_WatchActive)
         {
             result = PyTuple_GET_ITEM(obj, ig->index);
             Py_INCREF(result);

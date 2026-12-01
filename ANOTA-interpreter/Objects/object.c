@@ -2,6 +2,7 @@
 /* Generic object operations; and implementation of None */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_ceval.h"         // _Py_EnterRecursiveCall()
 #include "pycore_context.h"
 #include "pycore_initconfig.h"
@@ -916,9 +917,10 @@ restore:
     return 0;
 }
 
-PyObject *
-PyObject_GetAttr(PyObject *v, PyObject *name)
+static PyObject *
+object_getattr_impl(PyObject *v, PyObject *name)
 {
+    if (_PyAnota_CheckReadAttr(NULL, v, name) < 0) return NULL;
     PyTypeObject *tp = Py_TYPE(v);
     if (!PyUnicode_Check(name)) {
         PyErr_Format(PyExc_TypeError,
@@ -950,9 +952,36 @@ PyObject_GetAttr(PyObject *v, PyObject *name)
     return result;
 }
 
+PyObject *
+PyObject_GetAttr(PyObject *v, PyObject *name)
+{
+    PyObject *result = object_getattr_impl(v, name);
+    if (result != NULL && _PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+        _PyAnota_WatchCheckResult(result) < 0) {
+        Py_DECREF(result);
+        return NULL;
+    }
+    return result;
+}
+
+static int lookupattr_impl(PyObject *v, PyObject *name, PyObject **result);
+
 int
 _PyObject_LookupAttr(PyObject *v, PyObject *name, PyObject **result)
 {
+    int rc = lookupattr_impl(v, name, result);
+    if (rc > 0 && _PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+        _PyAnota_WatchCheckResult(*result) < 0) {
+        Py_CLEAR(*result);
+        return -1;
+    }
+    return rc;
+}
+
+static int
+lookupattr_impl(PyObject *v, PyObject *name, PyObject **result)
+{
+    if (_PyAnota_CheckReadAttr(NULL, v, name) < 0) { *result = NULL; return -1; }
     PyTypeObject *tp = Py_TYPE(v);
 
     if (!PyUnicode_Check(name)) {
@@ -1028,6 +1057,7 @@ PyObject_HasAttr(PyObject *v, PyObject *name)
 int
 PyObject_SetAttr(PyObject *v, PyObject *name, PyObject *value)
 {
+    if (_PyAnota_CheckWriteAttr(NULL, v, name) < 0) return -1;
     PyTypeObject *tp = Py_TYPE(v);
     int err;
 
@@ -1132,8 +1162,8 @@ _PyObject_NextNotImplemented(PyObject *self)
    `method` will point to the resolved attribute or NULL.  In the
    latter case, an error will be set.
 */
-int
-_PyObject_GetMethod(PyObject *obj, PyObject *name, PyObject **method)
+static int
+getmethod_impl(PyObject *obj, PyObject *name, PyObject **method)
 {
     PyTypeObject *tp = Py_TYPE(obj);
     PyObject *descr;
@@ -1210,6 +1240,29 @@ _PyObject_GetMethod(PyObject *obj, PyObject *name, PyObject **method)
 
     set_attribute_error_context(obj, name);
     return 0;
+}
+
+int
+_PyObject_GetMethod(PyObject *obj, PyObject *name, PyObject **method)
+{
+    int meth_found;
+    if (!_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        return getmethod_impl(obj, name, method);
+    }
+    if (Py_TYPE(obj)->tp_getattro != PyObject_GenericGetAttr || !PyUnicode_Check(name)) {
+        *method = PyObject_GetAttr(obj, name);
+        return 0;
+    }
+    if (_PyAnota_CheckReadAttr(NULL, obj, name) < 0) {
+        return 0;
+    }
+    meth_found = getmethod_impl(obj, name, method);
+    if (*method != NULL && _PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+        _PyAnota_WatchCheckResult(*method) < 0) {
+        Py_CLEAR(*method);
+        return 0;
+    }
+    return meth_found;
 }
 
 /* Generic GetAttr functions - put these in your tp_[gs]etattro slot. */
@@ -1329,9 +1382,22 @@ _PyObject_GenericGetAttrWithDict(PyObject *obj, PyObject *name,
     return res;
 }
 
+static PyObject *generic_getattr_checked(PyObject *obj, PyObject *name);
+
 PyObject *
 PyObject_GenericGetAttr(PyObject *obj, PyObject *name)
 {
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR)) {
+        PyObject *res = generic_getattr_checked(obj, name);
+        return _PyAnota_ReadResult(res);
+    }
+    return generic_getattr_checked(obj, name);
+}
+
+static PyObject *
+generic_getattr_checked(PyObject *obj, PyObject *name)
+{
+    if (_PyAnota_CheckReadAttr(NULL, obj, name) < 0) return NULL;
     return _PyObject_GenericGetAttrWithDict(obj, name, NULL, 0);
 }
 
@@ -1413,12 +1479,17 @@ _PyObject_GenericSetAttrWithDict(PyObject *obj, PyObject *name,
 int
 PyObject_GenericSetAttr(PyObject *obj, PyObject *name, PyObject *value)
 {
+    if (_PyAnota_CheckWriteAttr(NULL, obj, name) < 0) return -1;
     return _PyObject_GenericSetAttrWithDict(obj, name, value, NULL);
 }
 
 int
 PyObject_GenericSetDict(PyObject *obj, PyObject *value, void *context)
 {
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+        _PyAnota_WatchCheckDictReplace(obj) < 0) {
+        return -1;
+    }
     PyObject **dictptr = _PyObject_GetDictPtr(obj);
     if (dictptr == NULL) {
         PyErr_SetString(PyExc_AttributeError,
@@ -1435,8 +1506,15 @@ PyObject_GenericSetDict(PyObject *obj, PyObject *value, void *context)
                      "not a '%.200s'", Py_TYPE(value)->tp_name);
         return -1;
     }
+    PyObject *old = *dictptr;
     Py_INCREF(value);
-    Py_XSETREF(*dictptr, value);
+    *dictptr = value;
+    if (_PyAnota_NoteDict(obj) < 0) {
+        *dictptr = old;
+        Py_DECREF(value);
+        return -1;
+    }
+    Py_XDECREF(old);
     return 0;
 }
 

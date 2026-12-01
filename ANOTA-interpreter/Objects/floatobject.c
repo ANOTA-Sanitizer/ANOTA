@@ -247,6 +247,7 @@ float_dealloc(PyFloatObject *op)
             PyObject_Free(op);
             return;
         }
+        _PyAnotaLabel_Retire(op);
         state->numfree++;
         Py_SET_TYPE(op, (PyTypeObject *)state->free_list);
         state->free_list = op;

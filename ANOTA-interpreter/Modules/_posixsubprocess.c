@@ -1,6 +1,7 @@
 /* Authors: Gregory P. Smith & Jeffrey Yasskin */
 #include "Python.h"
 #include "pycore_fileutils.h"
+#include "anota_syscall.h"
 #if defined(HAVE_PIPE2) && !defined(_GNU_SOURCE)
 # define _GNU_SOURCE
 #endif
@@ -978,6 +979,22 @@ subprocess_fork_exec(PyObject *module, PyObject *args)
         old_sigmask = &old_sigs;
     }
 #endif
+
+    if (_PyAnotaSyscall_ObserveSpawn("subprocess", exec_array, cwd,
+                                     preexec_fn != Py_None) < 0) {
+#ifdef VFORK_USABLE
+        if (old_sigmask) {
+            (void)pthread_sigmask(SIG_SETMASK, old_sigmask, NULL);
+        }
+#endif
+        if (need_after_fork) {
+            PyObject *et, *ev, *tb;
+            PyErr_Fetch(&et, &ev, &tb);
+            PyOS_AfterFork_Parent();
+            _PyErr_ChainExceptions(et, ev, tb);
+        }
+        goto cleanup;
+    }
 
     pid = do_fork_exec(exec_array, argv, envp, cwd,
                        p2cread, p2cwrite, c2pread, c2pwrite,

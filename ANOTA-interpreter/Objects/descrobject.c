@@ -1,6 +1,8 @@
 /* Descriptors -- a new, flexible way to describe attributes */
 
 #include "Python.h"
+#include "anota_watch.h"
+#include "pycore_anota_call.h"
 #include "pycore_ceval.h"         // _Py_EnterRecursiveCall()
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
 #include "pycore_pystate.h"       // _PyThreadState_GET()
@@ -158,6 +160,9 @@ member_get(PyMemberDescrObject *descr, PyObject *obj, PyObject *type)
     if (obj == NULL) {
         return Py_NewRef(descr);
     }
+    if (_PyAnota_CheckReadAttr(NULL, obj, PyDescr_NAME(descr)) < 0) {
+        return NULL;
+    }
     if (descr_check((PyDescrObject *)descr, obj) < 0) {
         return NULL;
     }
@@ -177,6 +182,9 @@ getset_get(PyGetSetDescrObject *descr, PyObject *obj, PyObject *type)
 {
     if (obj == NULL) {
         return Py_NewRef(descr);
+    }
+    if (_PyAnota_CheckReadAttr(NULL, obj, PyDescr_NAME(descr)) < 0) {
+        return NULL;
     }
     if (descr_check((PyDescrObject *)descr, obj) < 0) {
         return NULL;
@@ -224,6 +232,9 @@ member_set(PyMemberDescrObject *descr, PyObject *obj, PyObject *value)
     if (descr_setcheck((PyDescrObject *)descr, obj, value) < 0) {
         return -1;
     }
+    if (_PyAnota_CheckWriteAttr(NULL, obj, PyDescr_NAME(descr)) < 0) {
+        return -1;
+    }
     return PyMember_SetOne((char *)obj, descr->d_member, value);
 }
 
@@ -231,6 +242,9 @@ static int
 getset_set(PyGetSetDescrObject *descr, PyObject *obj, PyObject *value)
 {
     if (descr_setcheck((PyDescrObject *)descr, obj, value) < 0) {
+        return -1;
+    }
+    if (_PyAnota_CheckWriteAttr(NULL, obj, PyDescr_NAME(descr)) < 0) {
         return -1;
     }
     if (descr->d_getset->set != NULL) {
@@ -294,6 +308,9 @@ static PyObject *
 method_vectorcall_VARARGS(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, kwnames)) {
@@ -318,6 +335,9 @@ static PyObject *
 method_vectorcall_VARARGS_KEYWORDS(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, NULL)) {
@@ -353,6 +373,9 @@ static PyObject *
 method_vectorcall_FASTCALL_KEYWORDS_METHOD(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, NULL)) {
@@ -373,6 +396,9 @@ static PyObject *
 method_vectorcall_FASTCALL(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, kwnames)) {
@@ -392,6 +418,9 @@ static PyObject *
 method_vectorcall_FASTCALL_KEYWORDS(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, NULL)) {
@@ -411,6 +440,9 @@ static PyObject *
 method_vectorcall_NOARGS(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, kwnames)) {
@@ -438,6 +470,9 @@ static PyObject *
 method_vectorcall_O(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames)
 {
+    if (_PyAnota_OnEffectiveCall(func, args, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyThreadState *tstate = _PyThreadState_GET();
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     if (method_check_args(func, args, nargs, kwnames)) {
@@ -1259,6 +1294,17 @@ typedef struct {
 } wrapperobject;
 
 #define Wrapper_Check(v) Py_IS_TYPE(v, &_PyMethodWrapper_Type)
+
+int
+_PyAnota_MethodWrapperParts(PyObject *obj, PyObject **descr, PyObject **self)
+{
+    if (!Wrapper_Check(obj)) {
+        return 0;
+    }
+    *descr = (PyObject *)((wrapperobject *)obj)->descr;
+    *self = ((wrapperobject *)obj)->self;
+    return 1;
+}
 
 static void
 wrapper_dealloc(wrapperobject *wp)

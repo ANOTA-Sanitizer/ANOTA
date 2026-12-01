@@ -11,6 +11,7 @@
 #ifdef HAVE_DYNAMIC_LOADING
 
 #include "importdl.h"
+#include "anota_syscall.h"
 
 #ifdef MS_WINDOWS
 extern dl_funcptr _PyImport_FindSharedFuncptrWindows(const char *prefix,
@@ -134,9 +135,13 @@ _PyImport_LoadDynamicModuleWithSpec(PyObject *spec, FILE *fp)
     pathbytes = PyUnicode_EncodeFSDefault(path);
     if (pathbytes == NULL)
         goto error;
-    exportfunc = _PyImport_FindSharedFuncptr(hook_prefix, name_buf,
-                                             PyBytes_AS_STRING(pathbytes),
-                                             fp);
+    {
+        int anota_import_previous = _PyAnotaSyscall_ImportEnter();
+        exportfunc = _PyImport_FindSharedFuncptr(hook_prefix, name_buf,
+                                                 PyBytes_AS_STRING(pathbytes),
+                                                 fp);
+        _PyAnotaSyscall_ImportLeave(anota_import_previous);
+    }
     Py_DECREF(pathbytes);
 #endif
 

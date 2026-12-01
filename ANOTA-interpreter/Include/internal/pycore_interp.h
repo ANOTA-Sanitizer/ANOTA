@@ -307,6 +307,8 @@ struct _is {
     struct type_cache type_cache;
 
     int int_max_str_digits;
+
+    void *anota_taint;
 };
 
 extern void _PyInterpreterState_ClearModules(PyInterpreterState *interp);

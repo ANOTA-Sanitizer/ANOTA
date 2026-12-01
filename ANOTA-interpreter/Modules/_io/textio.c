@@ -15,6 +15,7 @@
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 #include "structmember.h"         // PyMemberDef
 #include "_iomodule.h"
+#include "anota_syscall.h"
 
 /*[clinic input]
 module _io
@@ -704,6 +705,17 @@ typedef struct
     PyObject *weakreflist;
     PyObject *dict;
 } textio;
+
+int
+_PyIO_AnotaStreamFd(PyObject *stream)
+{
+    if (stream != NULL && PyObject_TypeCheck(stream, &PyTextIOWrapper_Type)) {
+        textio *self = (textio *)stream;
+        stream = self->ok > 0 && !self->detached ? self->buffer : NULL;
+    }
+    PyObject *raw = _PyBuffered_AnotaRaw(stream);
+    return _PyFileIO_AnotaFd(raw != NULL ? raw : stream);
+}
 
 static void
 textiowrapper_set_decoded_chars(textio *self, PyObject *chars);
@@ -1639,6 +1651,8 @@ _io_TextIOWrapper_write_impl(textio *self, PyObject *text)
     if (self->encoder == NULL)
         return _unsupported("not writable");
 
+    _PyAnotaSyscall_TOCTOU_WRITE(_PyIO_AnotaStreamFd((PyObject *)self), text);
+
     Py_INCREF(text);
 
     textlen = PyUnicode_GET_LENGTH(text);
@@ -2294,8 +2308,9 @@ _textiowrapper_readline(textio *self, Py_ssize_t limit)
         Py_CLEAR(chunks);
     }
     if (line == NULL) {
-        Py_INCREF(_PyIO_empty_str);
-        line = _PyIO_empty_str;
+        line = PyUnicode_New(0, 0);
+        if (line == NULL)
+            goto error;
     }
 
     return line;

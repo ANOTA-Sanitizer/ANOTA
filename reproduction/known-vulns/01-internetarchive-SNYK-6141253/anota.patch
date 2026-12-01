@@ -1,0 +1,10 @@
+--- a/internetarchive/files.py
++++ b/internetarchive/files.py
+@@ -186,6 +186,7 @@
+         :rtype: bool
+         :returns: True if file was successfully downloaded.
+         """
++        ANOTA_SYSCALL.TOCTOU.BLOCK(PATH=os.path.abspath(destdir or "."))
+         verbose = False if verbose is None else verbose
+         ignore_existing = False if ignore_existing is None else ignore_existing
+         checksum = False if checksum is None else checksum

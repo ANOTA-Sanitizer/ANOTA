@@ -1,6 +1,7 @@
 #include "Python.h"
 #include "pycore_long.h"          // _PyLong_GetZero()
 #include "structmember.h"         // PyMemberDef
+#include "anota_taint.h"
 
 #ifdef STDC_HEADERS
 #include <stddef.h>
@@ -2475,6 +2476,9 @@ tuplegetter_descr_get(PyObject *self, PyObject *obj, PyObject *type)
 
     result = PyTuple_GET_ITEM(obj, index);
     Py_INCREF(result);
+    if (_PyAnotaTaint_InstalledOrigins != 0) {
+        _PyAnotaTaint_PropagateSubscrRef(obj, NULL, &result);
+    }
     return result;
 }
 

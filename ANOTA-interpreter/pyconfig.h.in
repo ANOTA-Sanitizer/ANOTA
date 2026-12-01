@@ -22,6 +22,10 @@
 /* The normal alignment of `size_t', in bytes. */
 #undef ALIGNOF_SIZE_T
 
+/* Define to store ANOTA taint labels in a side table (stock PyObject layout)
+   */
+#undef ANOTA_LABEL_SIDE_TABLE
+
 /* Alternative SOABI used in debug build to load C extensions built in release
    mode */
 #undef ALT_SOABI

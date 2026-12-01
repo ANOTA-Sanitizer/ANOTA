@@ -2,6 +2,7 @@
 #include "pycore_fileutils.h"     // fileutils definitions
 #include "pycore_runtime.h"       // _PyRuntime
 #include "osdefs.h"               // SEP
+#include "anota_syscall.h"
 #include <locale.h>
 
 #ifdef MS_WINDOWS
@@ -1501,6 +1502,13 @@ _Py_open_impl(const char *pathname, int flags, int gil_held)
             Py_DECREF(pathname_obj);
             return -1;
         }
+#ifndef MS_WINDOWS
+        if (_PyAnotaSyscall_ObserveOpen("open", pathname, NULL, ANOTA_DIR_FD_CWD,
+                                        flags, 0) < 0) {
+            Py_DECREF(pathname_obj);
+            return -1;
+        }
+#endif
 
         do {
             Py_BEGIN_ALLOW_THREADS
@@ -1575,6 +1583,9 @@ FILE *
 _Py_wfopen(const wchar_t *path, const wchar_t *mode)
 {
     FILE *f;
+#ifndef MS_WINDOWS
+    int anota_gil = _PyThreadState_UncheckedGet() != NULL && PyGILState_Check();
+#endif
     if (PySys_Audit("open", "uui", path, mode, 0) < 0) {
         return NULL;
     }
@@ -1589,6 +1600,10 @@ _Py_wfopen(const wchar_t *path, const wchar_t *mode)
     }
     cpath = _Py_EncodeLocaleRaw(path, NULL);
     if (cpath == NULL) {
+        return NULL;
+    }
+    if (anota_gil && _PyAnotaSyscall_ObserveFopen("open", cpath, cmode) < 0) {
+        PyMem_RawFree(cpath);
         return NULL;
     }
     f = fopen(cpath, cmode);
@@ -1680,6 +1695,10 @@ _Py_fopen_obj(PyObject *path, const char *mode)
         Py_DECREF(bytes);
         return NULL;
     }
+    if (_PyAnotaSyscall_ObserveFopen("open", path_bytes, mode) < 0) {
+        Py_DECREF(bytes);
+        return NULL;
+    }
 
     do {
         Py_BEGIN_ALLOW_THREADS
@@ -1718,8 +1737,35 @@ _Py_fopen_obj(PyObject *path, const char *mode)
    (the syscall is not retried).
 
    Release the GIL to call read(). The caller must hold the GIL. */
+#ifndef MS_WINDOWS
+static int
+anota_fdio_retry(const char *api, const char *raw, int fd, int write)
+{
+    if (PyErr_CheckSignals() < 0) return 1;
+    return api != NULL && _PyAnotaSyscall_ObserveFdIO(api, raw, fd, write) < 0;
+}
+#  define ANOTA_FDIO_RETRY(api, raw, fd, w) anota_fdio_retry(api, raw, fd, w)
+#else
+#  define ANOTA_FDIO_RETRY(api, raw, fd, w) PyErr_CheckSignals()
+#endif
+
+static Py_ssize_t _Py_read_impl(int fd, void *buf, size_t count,
+                                const char *api, const char *raw);
+
 Py_ssize_t
 _Py_read(int fd, void *buf, size_t count)
+{
+    return _Py_read_impl(fd, buf, count, NULL, NULL);
+}
+
+Py_ssize_t
+_PyAnota_Read(int fd, void *buf, size_t count, const char *api, const char *raw)
+{
+    return _Py_read_impl(fd, buf, count, api, raw);
+}
+
+static Py_ssize_t
+_Py_read_impl(int fd, void *buf, size_t count, const char *api, const char *raw)
 {
     Py_ssize_t n;
     int err;
@@ -1735,6 +1781,12 @@ _Py_read(int fd, void *buf, size_t count)
     if (count > _PY_READ_MAX) {
         count = _PY_READ_MAX;
     }
+#ifndef MS_WINDOWS
+    if (api != NULL && _PyAnotaSyscall_ObserveFdIO(api, raw, fd, 0) < 0) {
+        errno = EPERM;
+        return -1;
+    }
+#endif
 
     _Py_BEGIN_SUPPRESS_IPH
     do {
@@ -1750,7 +1802,7 @@ _Py_read(int fd, void *buf, size_t count)
         err = errno;
         Py_END_ALLOW_THREADS
     } while (n < 0 && err == EINTR &&
-            !(async_err = PyErr_CheckSignals()));
+            !(async_err = ANOTA_FDIO_RETRY(api, raw, fd, 0)));
     _Py_END_SUPPRESS_IPH
 
     if (async_err) {
@@ -1770,7 +1822,8 @@ _Py_read(int fd, void *buf, size_t count)
 }
 
 static Py_ssize_t
-_Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
+_Py_write_impl(int fd, const void *buf, size_t count, int gil_held,
+               const char *api, const char *raw)
 {
     Py_ssize_t n;
     int err;
@@ -1799,6 +1852,12 @@ _Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
     if (count > _PY_WRITE_MAX) {
         count = _PY_WRITE_MAX;
     }
+#ifndef MS_WINDOWS
+    if (api != NULL && _PyAnotaSyscall_ObserveFdIO(api, raw, fd, 1) < 0) {
+        errno = EPERM;
+        return -1;
+    }
+#endif
 
     if (gil_held) {
         do {
@@ -1814,7 +1873,7 @@ _Py_write_impl(int fd, const void *buf, size_t count, int gil_held)
             err = errno;
             Py_END_ALLOW_THREADS
         } while (n < 0 && err == EINTR &&
-                !(async_err = PyErr_CheckSignals()));
+                !(async_err = ANOTA_FDIO_RETRY(api, raw, fd, 1)));
     }
     else {
         do {
@@ -1867,7 +1926,15 @@ _Py_write(int fd, const void *buf, size_t count)
      * handler raised an exception. */
     assert(!PyErr_Occurred());
 
-    return _Py_write_impl(fd, buf, count, 1);
+    return _Py_write_impl(fd, buf, count, 1, NULL, NULL);
+}
+
+Py_ssize_t
+_PyAnota_Write(int fd, const void *buf, size_t count, const char *api, const char *raw)
+{
+    assert(PyGILState_Check());
+    assert(!PyErr_Occurred());
+    return _Py_write_impl(fd, buf, count, 1, api, raw);
 }
 
 /* Write count bytes of buf into fd.
@@ -1880,7 +1947,7 @@ _Py_write(int fd, const void *buf, size_t count)
 Py_ssize_t
 _Py_write_noraise(int fd, const void *buf, size_t count)
 {
-    return _Py_write_impl(fd, buf, count, 0);
+    return _Py_write_impl(fd, buf, count, 0, NULL, NULL);
 }
 
 #ifdef HAVE_READLINK

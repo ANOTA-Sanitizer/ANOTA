@@ -3,6 +3,7 @@
 #define PY_SSIZE_T_CLEAN
 
 #include "Python.h"
+#include "anota_taint.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
 #include "pycore_bytes_methods.h" // _Py_bytes_startswith()
 #include "pycore_format.h"        // F_LJUST
@@ -30,6 +31,12 @@ _Py_IDENTIFIER(__bytes__);
 */
 #define PyBytesObject_SIZE (offsetof(PyBytesObject, ob_sval) + 1)
 
+#ifdef ANOTA_NO_CHAR_CACHE
+#  define CACHE_ONE_BYTE 0
+#else
+#  define CACHE_ONE_BYTE 1
+#endif
+
 /* Forward declaration */
 Py_LOCAL_INLINE(Py_ssize_t) _PyBytesWriter_GetSize(_PyBytesWriter *writer,
                                                    char *str);
@@ -54,10 +61,31 @@ static inline PyObject* bytes_get_empty(void)
 }
 
 
+static PyObject *
+bytes_alloc_empty(void)
+{
+    PyBytesObject *op = (PyBytesObject *)PyObject_Malloc(PyBytesObject_SIZE);
+    if (op == NULL) {
+        return NULL;
+    }
+    _PyObject_InitVar((PyVarObject*)op, &PyBytes_Type, 0);
+    op->ob_shash = -1;
+    op->ob_sval[0] = '\0';
+    return (PyObject *)op;
+}
+
+
 // Return a strong reference to the empty bytes string singleton.
 static inline PyObject* bytes_new_empty(void)
 {
-    PyObject *empty = bytes_get_empty();
+    PyObject *empty;
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+    empty = bytes_alloc_empty();
+    if (empty != NULL) {
+        return empty;
+    }
+#endif
+    empty = bytes_get_empty();
     Py_INCREF(empty);
     return (PyObject *)empty;
 }
@@ -67,17 +95,30 @@ static int
 bytes_create_empty_string_singleton(struct _Py_bytes_state *state)
 {
     // Create the empty bytes string singleton
-    PyBytesObject *op = (PyBytesObject *)PyObject_Malloc(PyBytesObject_SIZE);
+    PyObject *op = bytes_alloc_empty();
     if (op == NULL) {
         return -1;
     }
-    _PyObject_InitVar((PyVarObject*)op, &PyBytes_Type, 0);
-    op->ob_shash = -1;
-    op->ob_sval[0] = '\0';
-
     assert(state->empty_string == NULL);
-    state->empty_string = (PyObject *)op;
+    state->empty_string = op;
     return 0;
+}
+
+PyObject *
+_PyBytes_AnotaNewEmpty(void)
+{
+    PyObject *op = bytes_alloc_empty();
+    if (op == NULL) {
+        PyErr_NoMemory();
+    }
+    return op;
+}
+
+int
+_PyBytes_AnotaIsEmptySingleton(PyObject *op)
+{
+    struct _Py_bytes_state *state = get_bytes_state();
+    return op == state->empty_string;
 }
 
 
@@ -144,7 +185,7 @@ PyBytes_FromStringAndSize(const char *str, Py_ssize_t size)
             "Negative size passed to PyBytes_FromStringAndSize");
         return NULL;
     }
-    if (size == 1 && str != NULL) {
+    if (CACHE_ONE_BYTE && size == 1 && str != NULL) {
         struct _Py_bytes_state *state = get_bytes_state();
         op = state->characters[*str & UCHAR_MAX];
         if (op != NULL) {
@@ -163,8 +204,13 @@ PyBytes_FromStringAndSize(const char *str, Py_ssize_t size)
         return (PyObject *) op;
 
     memcpy(op->ob_sval, str, size);
+    if ((size > 1 || !CACHE_ONE_BYTE) &&
+        _PyAnotaTaint_ImportBuffer((PyObject *)op, str, size) < 0) {
+        Py_DECREF(op);
+        return NULL;
+    }
     /* share short strings */
-    if (size == 1) {
+    if (CACHE_ONE_BYTE && size == 1) {
         struct _Py_bytes_state *state = get_bytes_state();
         Py_INCREF(op);
         state->characters[*str & UCHAR_MAX] = op;
@@ -190,7 +236,7 @@ PyBytes_FromString(const char *str)
     if (size == 0) {
         return bytes_new_empty();
     }
-    else if (size == 1) {
+    else if (CACHE_ONE_BYTE && size == 1) {
         op = state->characters[*str & UCHAR_MAX];
         if (op != NULL) {
             Py_INCREF(op);
@@ -206,8 +252,13 @@ PyBytes_FromString(const char *str)
     _PyObject_InitVar((PyVarObject*)op, &PyBytes_Type, size);
     op->ob_shash = -1;
     memcpy(op->ob_sval, str, size+1);
+    if ((size > 1 || !CACHE_ONE_BYTE) &&
+        _PyAnotaTaint_ImportBuffer((PyObject *)op, str, (Py_ssize_t)size) < 0) {
+        Py_DECREF(op);
+        return NULL;
+    }
     /* share short strings */
-    if (size == 1) {
+    if (CACHE_ONE_BYTE && size == 1) {
         assert(state->characters[*str & UCHAR_MAX] == NULL);
         Py_INCREF(op);
         state->characters[*str & UCHAR_MAX] = op;
@@ -1241,6 +1292,8 @@ PyBytes_AsString(PyObject *op)
              "expected bytes, %.200s found", Py_TYPE(op)->tp_name);
         return NULL;
     }
+    (void)_PyAnotaTaint_ExportBuffer(op, ((PyBytesObject *)op)->ob_sval,
+                                     PyBytes_GET_SIZE(op));
     return ((PyBytesObject *)op)->ob_sval;
 }
 
@@ -1268,6 +1321,9 @@ PyBytes_AsStringAndSize(PyObject *obj,
                         "embedded null byte");
         return -1;
     }
+    if (_PyAnotaTaint_ExportBuffer(obj, *s, PyBytes_GET_SIZE(obj)) < 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -1275,6 +1331,9 @@ PyBytes_AsStringAndSize(PyObject *obj,
 /* Methods */
 
 #define STRINGLIB_GET_EMPTY() bytes_get_empty()
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+#  define STRINGLIB_NEW_EMPTY() bytes_new_empty()
+#endif
 
 #include "stringlib/stringdefs.h"
 
@@ -1289,6 +1348,7 @@ PyBytes_AsStringAndSize(PyObject *obj,
 #include "stringlib/transmogrify.h"
 
 #undef STRINGLIB_GET_EMPTY
+#undef STRINGLIB_NEW_EMPTY
 
 PyObject *
 PyBytes_Repr(PyObject *obj, int smartquotes)
@@ -1662,6 +1722,7 @@ bytes_subscript(PyBytesObject* self, PyObject* item)
 static int
 bytes_buffer_getbuffer(PyBytesObject *self, Py_buffer *view, int flags)
 {
+    (void)_PyAnotaTaint_ExportBuffer((PyObject *)self, self->ob_sval, Py_SIZE(self));
     return PyBuffer_FillInfo(view, (PyObject*)self, (void *)self->ob_sval, Py_SIZE(self),
                              1, flags);
 }
@@ -3037,6 +3098,12 @@ _PyBytes_Resize(PyObject **pv, Py_ssize_t newsize)
         Py_DECREF(v);
         return 0;
     }
+    _PyAnotaLabelToken label_token;
+    if (_PyAnotaLabel_PrepareMove(v, &label_token) < 0) {
+        *pv = NULL;
+        Py_DECREF(v);
+        return -1;
+    }
     /* XXX UNREF/NEWREF interface should be more symmetrical */
 #ifdef Py_REF_DEBUG
     _Py_RefTotal--;
@@ -3051,6 +3118,7 @@ _PyBytes_Resize(PyObject **pv, Py_ssize_t newsize)
         PyErr_NoMemory();
         return -1;
     }
+    _PyAnotaLabel_CommitMove(v, *pv, &label_token);
     _Py_NewReference(*pv);
     sv = (PyBytesObject *) *pv;
     Py_SET_SIZE(sv, newsize);

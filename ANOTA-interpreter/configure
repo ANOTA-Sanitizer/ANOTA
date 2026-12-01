@@ -826,6 +826,7 @@ enable_shared
 enable_profiling
 with_pydebug
 with_trace_refs
+with_anota_label_side_table
 with_assertions
 enable_optimizations
 with_lto
@@ -1549,6 +1550,10 @@ Optional Packages:
   --with-pydebug          build with Py_DEBUG defined (default is no)
   --with-trace-refs       enable tracing references for debugging purpose
                           (default is no)
+  --without-anota-label-side-table
+                          store ANOTA taint labels in a PyObject field
+                          (legacy, non-stock object ABI) instead of a side
+                          table (default is the side table)
   --with-assertions       build with C assertions enabled (default is no)
   --with-lto              enable Link-Time-Optimization in any build (default
                           is no)
@@ -6459,6 +6464,26 @@ if test "$with_trace_refs" = "yes"
 then
 
 $as_echo "#define Py_TRACE_REFS 1" >>confdefs.h
+
+fi
+
+{ $as_echo "$as_me:${as_lineno-$LINENO}: checking for --with-anota-label-side-table" >&5
+$as_echo_n "checking for --with-anota-label-side-table... " >&6; }
+
+# Check whether --with-anota-label-side-table was given.
+if test "${with_anota_label_side_table+set}" = set; then :
+  withval=$with_anota_label_side_table;
+else
+  with_anota_label_side_table=yes
+fi
+
+{ $as_echo "$as_me:${as_lineno-$LINENO}: result: $with_anota_label_side_table" >&5
+$as_echo "$with_anota_label_side_table" >&6; }
+
+if test "$with_anota_label_side_table" = "yes"
+then
+
+$as_echo "#define ANOTA_LABEL_SIDE_TABLE 1" >>confdefs.h
 
 fi
 

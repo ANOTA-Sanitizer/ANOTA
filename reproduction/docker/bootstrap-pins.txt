@@ -1,0 +1,6 @@
+# The bootstrap of every venv (the rows' setup.sh), pinned to the versions that produced the
+# reproduction results. Used as a pip constraints file (-c), so it pins without installing
+# anything by itself.
+pip==26.3
+setuptools==80.10.2
+wheel==0.48.0

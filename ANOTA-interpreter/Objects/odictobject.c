@@ -465,6 +465,7 @@ later:
 */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_object.h"
 #include <stddef.h>               // offsetof()
 #include "dict-common.h"
@@ -1069,13 +1070,91 @@ OrderedDict_pop_impl(PyODictObject *self, PyObject *key,
     return _odict_popkey((PyObject *)self, key, default_value);
 }
 
+static void
+_odict_anota_relink(PyODictObject *od, PyObject *key, Py_hash_t hash,
+                    PyObject *prevkey)
+{
+    PyDictObject *mp = (PyDictObject *)od;
+    PyDictKeysObject *keys = mp->ma_keys;
+    PyObject *et, *ev, *etb, *value = NULL;
+    _ODictNode *node, *prev = NULL;
+    uint64_t version;
+    Py_ssize_t ix;
+
+    _odict_FOREACH(od, node) {
+        if (_odictnode_KEY(node) == key) {
+            return;
+        }
+    }
+    if (od->od_fast_nodes == NULL || od->od_resize_sentinel != keys ||
+        od->od_fast_nodes_size != keys->dk_size) {
+        return;
+    }
+    version = mp->ma_version_tag;
+    PyErr_Fetch(&et, &ev, &etb);
+    ix = (keys->dk_lookup)(mp, key, hash, &value);
+    if (ix < 0 || value == NULL) {
+        PyErr_Clear();
+        PyErr_Restore(et, ev, etb);
+        return;
+    }
+    PyErr_Restore(et, ev, etb);
+    if (mp->ma_version_tag != version || mp->ma_keys != keys ||
+        od->od_fast_nodes == NULL || od->od_resize_sentinel != keys ||
+        od->od_fast_nodes_size != keys->dk_size ||
+        ix >= od->od_fast_nodes_size || od->od_fast_nodes[ix] != NULL) {
+        return;
+    }
+    _odict_FOREACH(od, node) {
+        if (_odictnode_KEY(node) == key) {
+            return;
+        }
+    }
+    if (prevkey != NULL) {
+        _odict_FOREACH(od, prev) {
+            if (_odictnode_KEY(prev) == prevkey) {
+                break;
+            }
+        }
+    }
+    node = (_ODictNode *)PyMem_Malloc(sizeof(_ODictNode));
+    if (node == NULL) {
+        return;
+    }
+    Py_INCREF(key);
+    _odictnode_KEY(node) = key;
+    _odictnode_HASH(node) = hash;
+    od->od_fast_nodes[ix] = node;
+    if (prevkey == NULL) {
+        _odict_add_head(od, node);
+    }
+    else if (prev == NULL) {
+        _odict_add_tail(od, node);
+    }
+    else {
+        _odictnode_PREV(node) = prev;
+        _odictnode_NEXT(node) = _odictnode_NEXT(prev);
+        if (_odictnode_NEXT(prev) == NULL) {
+            _odict_LAST(od) = node;
+        }
+        else {
+            _odictnode_PREV(_odictnode_NEXT(prev)) = node;
+        }
+        _odictnode_NEXT(prev) = node;
+        od->od_state++;
+    }
+}
+
 static PyObject *
 _odict_popkey_hash(PyObject *od, PyObject *key, PyObject *failobj,
                    Py_hash_t hash)
 {
     _ODictNode *node;
     PyObject *value = NULL;
+    PyObject *anota_key = NULL, *anota_prevkey = NULL;
 
+    if (_PyAnota_CheckDictStore(od, key, NULL) < 0)
+        return NULL;
     /* Pop the node first to avoid a possible dict resize (due to
        eval loop reentrancy) and complications due to hash collision
        resolution. */
@@ -1085,8 +1164,18 @@ _odict_popkey_hash(PyObject *od, PyObject *key, PyObject *failobj,
             return NULL;
     }
     else {
+        if (!PyODict_CheckExact(od)) {
+            anota_key = _odictnode_KEY(node);
+            Py_INCREF(anota_key);
+            if (_odictnode_PREV(node) != NULL) {
+                anota_prevkey = _odictnode_KEY(_odictnode_PREV(node));
+                Py_INCREF(anota_prevkey);
+            }
+        }
         int res = _odict_clear_node((PyODictObject *)od, node, key, hash);
         if (res < 0) {
+            Py_XDECREF(anota_key);
+            Py_XDECREF(anota_prevkey);
             return NULL;
         }
     }
@@ -1107,7 +1196,7 @@ _odict_popkey_hash(PyObject *od, PyObject *key, PyObject *failobj,
     else {
         int exists = PySequence_Contains(od, key);
         if (exists < 0)
-            return NULL;
+            goto anota_restore;
         if (exists) {
             value = PyObject_GetItem(od, key);
             if (value != NULL) {
@@ -1116,6 +1205,15 @@ _odict_popkey_hash(PyObject *od, PyObject *key, PyObject *failobj,
                 }
             }
         }
+    anota_restore:
+        if (anota_key != NULL && PyErr_Occurred()) {
+            _odict_anota_relink((PyODictObject *)od, anota_key, hash,
+                                anota_prevkey);
+        }
+        Py_XDECREF(anota_key);
+        Py_XDECREF(anota_prevkey);
+        if (exists < 0)
+            return NULL;
     }
 
     /* Apply the fallback value, if necessary. */
@@ -1679,6 +1777,9 @@ PyODict_DelItem(PyObject *od, PyObject *key)
     Py_hash_t hash = PyObject_Hash(key);
     if (hash == -1)
         return -1;
+    if (_PyAnota_CheckDictStore(od, key, NULL) < 0) {
+        return -1;
+    }
     res = _odict_clear_node((PyODictObject *)od, NULL, key, hash);
     if (res < 0)
         return -1;

@@ -1,0 +1,509 @@
+{
+  "schema_version": 1,
+  "doc": "Shared ANOTA_SYSCALL policy test vectors for every backend (Rust eBPF daemon, in-process C).",
+  "encoding": {
+    "kinds": {"PATH": 1, "PATH_DIR": 2, "DOMAIN": 3, "IP": 4, "PROTOCOL": 5, "SCHEME": 6, "HOST": 7, "BASENAME": 8},
+    "flags": {"WILDCARD": 256, "ICASE": 512}
+  },
+  "cases": [
+    {
+      "id": "path-exact-is-not-a-suffix-match",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/work",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/secret", "wire": [1, "/data/secret"]}
+      ],
+      "checks": [
+        {"scopes": ["READ", "FILE"], "field": "PATH", "target": "/data/secret", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ", "FILE"], "field": "PATH", "target": "/data/secret2", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ", "FILE"], "field": "PATH", "target": "/x/data/secret", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ", "FILE"], "field": "PATH", "target": "/data", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "v1-relative-rule-is-anchored-at-cwd",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/work/app",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "secret", "wire": [1, "secret"]},
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "../shared/key", "wire": [1, "../shared/key"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/work/app/secret", "expect": {"v1": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/other/secret", "expect": {"v1": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/work/shared/key", "expect": {"v1": "block"}}
+      ]
+    },
+    {
+      "id": "path-rule-is-lexically-normalized",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/data//x/./y/../z", "wire": [1, "/data//x/./y/../z"]}
+      ],
+      "checks": [
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/data/x/z", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/data/x/y/z", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "glob-star-is-one-segment-in-v2",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/*.txt", "wire": [257, "/data/*.txt"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a.txt", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/.txt", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/sub/a.txt", "expect": {"v1": "block", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a.txt.bak", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data2/a.txt", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "glob-star-requires-its-segment",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/*", "wire": [257, "/data/*"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/x", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/x/y", "expect": {"v1": "block", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "only-star-is-a-metacharacter",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/?[ab]*", "wire": [257, "/data/?[ab]*"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/?[ab]x", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/xa", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "glob-star-matches-within-segments",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "FILE", "side": "block", "field": "PATH", "value": "/home/*/.ssh/id_*", "wire": [257, "/home/*/.ssh/id_*"]}
+      ],
+      "checks": [
+        {"scopes": ["FILE"], "field": "PATH", "target": "/home/u/.ssh/id_rsa", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["FILE"], "field": "PATH", "target": "/home/a/b/.ssh/id_rsa", "expect": {"v1": "block", "v2": "allow"}},
+        {"scopes": ["FILE"], "field": "PATH", "target": "/home/u/.ssh/known_hosts", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "glob-double-star-is-recursive",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/**/key.pem", "wire": [257, "/data/**/key.pem"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/key.pem", "expect": {"v1": "allow", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a/key.pem", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a/b/c/key.pem", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a/key.pem.old", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/datakey.pem", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "glob-trailing-double-star-includes-the-directory",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/data/**", "wire": [257, "/data/**"]}
+      ],
+      "checks": [
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/data", "expect": {"v1": "allow", "v2": "block"}},
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/data/x", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/data/x/y", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/database", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "directory-rule-covers-itself-and-descendants",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/", "wire": [2, "/data/"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/x/y", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/database", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "directory-glob-in-v2",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/home/*/", "wire": [258, "/home/*/"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/home/u", "expect": {"v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/home/u/.ssh/id_rsa", "expect": {"v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/home", "expect": {"v2": "allow"}}
+      ]
+    },
+    {
+      "id": "icase-is-ascii-case-insensitive",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/*.PEM", "icase": true, "wire": [769, "/data/*.PEM"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a.pem", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/DATA/A.Pem", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a.pom", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "case-sensitive-by-default",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/*.PEM", "wire": [257, "/data/*.PEM"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a.pem", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/data/a.PEM", "expect": {"v1": "block", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "basename-matches-the-final-component",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/work",
+      "rules": [
+        {"scope": "EXECVE", "side": "block", "field": "BASENAME", "value": "ls", "wire": [8, "ls"]},
+        {"scope": "READ", "side": "block", "field": "BASENAME", "value": "*.pem", "wire": [264, "*.pem"]}
+      ],
+      "checks": [
+        {"scopes": ["EXECVE"], "field": "PATH", "target": "/usr/bin/ls", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["EXECVE"], "field": "PATH", "target": "/usr/bin/lsof", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["EXECVE"], "field": "PATH", "target": "/work/ls/run", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/etc/ssl/key.pem", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/etc/key.pem/data", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "block-wins-over-allow",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "FILE", "side": "allow", "field": "PATH", "value": "/safe/", "wire": [2, "/safe/"]},
+        {"scope": "FILE", "side": "block", "field": "PATH", "value": "/safe/*.key", "wire": [257, "/safe/*.key"]}
+      ],
+      "checks": [
+        {"scopes": ["FILE"], "field": "PATH", "target": "/safe/a", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["FILE"], "field": "PATH", "target": "/safe/a.key", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["FILE"], "field": "PATH", "target": "/safe/sub/a.key", "expect": {"v1": "block", "v2": "allow"}},
+        {"scopes": ["FILE"], "field": "PATH", "target": "/safe2/a", "expect": {"v1": "block", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "allow-entries-of-one-field-are-alternatives",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "OPEN", "side": "allow", "field": "PATH", "value": "/a/", "wire": [2, "/a/"]},
+        {"scope": "OPEN", "side": "allow", "field": "PATH", "value": "/b/x", "wire": [1, "/b/x"]}
+      ],
+      "checks": [
+        {"scopes": ["OPEN"], "field": "PATH", "target": "/a/1", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["OPEN"], "field": "PATH", "target": "/b/x", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["OPEN"], "field": "PATH", "target": "/b/y", "expect": {"v1": "block", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "rules-apply-only-to-their-scope-and-scopes-intersect",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "FILE", "side": "allow", "field": "PATH", "value": "/safe/", "wire": [2, "/safe/"]},
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/safe/secret", "wire": [1, "/safe/secret"]}
+      ],
+      "checks": [
+        {"scopes": ["FILE", "READ"], "field": "PATH", "target": "/safe/secret", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["FILE", "WRITE"], "field": "PATH", "target": "/safe/secret", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/elsewhere", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["FILE", "READ"], "field": "PATH", "target": "/elsewhere", "expect": {"v1": "block", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "allow-lists-only-constrain-their-own-field",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "NETWORK", "side": "allow", "field": "IP", "value": "127.0.0.1", "wire": [4, "127.0.0.1"]}
+      ],
+      "checks": [
+        {"scopes": ["NETWORK"], "field": "PROTOCOL", "target": "6", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["NETWORK"], "field": "IP", "target": "127.0.0.1", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["NETWORK"], "field": "IP", "target": "10.0.0.1", "expect": {"v1": "block", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "ip-legacy-octet-wildcard",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "127.*", "wire": [260, "127.*"]}
+      ],
+      "checks": [
+        {"scopes": ["CONNECT"], "field": "IP", "target": "127.0.0.1", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "127.255.0.9", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "128.0.0.1", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "::ffff:127.0.0.1", "expect": {"v1": "allow", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "ip-cidr-and-numeric-matching",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "10.0.0.0/8", "wire": [4, "10.0.0.0/8"]},
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "fe80::/10", "wire": [4, "fe80::/10"]},
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "::1", "wire": [4, "::1"]},
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "192.168.1.7", "wire": [4, "192.168.1.7"]}
+      ],
+      "checks": [
+        {"scopes": ["CONNECT"], "field": "IP", "target": "10.1.2.3", "expect": {"v1": "allow", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "11.0.0.1", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "fe80::1", "expect": {"v1": "allow", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "febf::1", "expect": {"v1": "allow", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "fec0::1", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "::1", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "192.168.1.7", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "192.168.1.70", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "::ffff:10.9.9.9", "expect": {"v1": "allow", "v2": "block"}}
+      ]
+    },
+    {
+      "id": "ip-mapped-ipv6-rule-matches-ipv4-target",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "::ffff:10.0.0.1", "wire": [4, "::ffff:10.0.0.1"]},
+        {"scope": "CONNECT", "side": "block", "field": "IP", "value": "::ffff:0:0/96", "wire": [4, "::ffff:0:0/96"]}
+      ],
+      "checks": [
+        {"scopes": ["CONNECT"], "field": "IP", "target": "10.0.0.1", "expect": {"v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "::ffff:8.8.8.8", "expect": {"v2": "block"}},
+        {"scopes": ["CONNECT"], "field": "IP", "target": "8.8.8.8", "expect": {"v2": "allow"}}
+      ]
+    },
+    {
+      "id": "protocol-is-numeric-exact",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "SOCKET", "side": "block", "field": "PROTOCOL", "value": "17", "wire": [5, "17"]}
+      ],
+      "checks": [
+        {"scopes": ["SOCKET"], "field": "PROTOCOL", "target": "17", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["SOCKET"], "field": "PROTOCOL", "target": "6", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "protocol-wildcard-matches-every-protocol",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "SOCKET", "side": "block", "field": "PROTOCOL", "value": "*", "wire": [261, "*"]},
+        {"scope": "SENDTO", "side": "allow", "field": "PROTOCOL", "value": "*", "wire": [261, "*"]}
+      ],
+      "checks": [
+        {"scopes": ["SOCKET"], "field": "PROTOCOL", "target": "6", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["SENDTO"], "field": "PROTOCOL", "target": "17", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "wildcard-removed-by-normalization-is-a-plain-directory",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/safe/*/../", "wire": [258, "/safe/*/../"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/safe", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/safe/key", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/safe2", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "root-is-not-a-segment",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "READ", "side": "block", "field": "PATH", "value": "/*", "wire": [257, "/*"]},
+        {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/**/*", "wire": [257, "/**/*"]},
+        {"scope": "OPEN", "side": "block", "field": "PATH", "value": "/**", "wire": [257, "/**"]}
+      ],
+      "checks": [
+        {"scopes": ["READ"], "field": "PATH", "target": "/", "expect": {"v2": "allow"}},
+        {"scopes": ["READ"], "field": "PATH", "target": "/x", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/", "expect": {"v2": "allow"}},
+        {"scopes": ["WRITE"], "field": "PATH", "target": "/x/y", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["OPEN"], "field": "PATH", "target": "/", "expect": {"v2": "block"}}
+      ]
+    },
+    {
+      "id": "mode-any-matches-requested-permission-bits",
+      "backends": ["ebpf", "inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/data/key", "mode_any": 63, "wire": [1, "/data/key", {"mode_any": 63}]},
+        {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/pub/", "mode_any": 2, "wire": [2, "/pub/", {"mode_any": 2}]}
+      ],
+      "checks": [
+        {"scopes": ["WRITE", "FILE", "OPEN"], "field": "PATH", "target": "/data/key", "mode": 438, "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE", "FILE", "OPEN"], "field": "PATH", "target": "/data/key", "mode": 384, "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["WRITE", "FILE", "OPEN"], "field": "PATH", "target": "/data/key", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["WRITE", "FILE"], "field": "PATH", "target": "/data/key", "mode": 4064, "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE", "FILE"], "field": "PATH", "target": "/data/other", "mode": 438, "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["WRITE", "FILE"], "field": "PATH", "target": "/pub/x", "mode": 438, "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["WRITE", "FILE"], "field": "PATH", "target": "/pub/x", "mode": 420, "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["WRITE", "FILE"], "field": "PATH", "target": "/pub/x", "mode": 2541, "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["READ", "FILE"], "field": "PATH", "target": "/data/key", "mode": 438, "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "host-star-is-one-label-in-v2",
+      "backends": ["inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "URL", "side": "block", "field": "HOST", "value": "*.example.com", "wire": [263, "*.example.com"]}
+      ],
+      "checks": [
+        {"scopes": ["URL"], "field": "HOST", "target": "a.example.com", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "A.Example.COM.", "expect": {"v2": "block"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "a.b.example.com", "expect": {"v1": "block", "v2": "allow"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "example.com", "expect": {"v1": "allow", "v2": "allow"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "evilexample.com", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "host-double-star-is-zero-or-more-labels",
+      "backends": ["inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "URL", "side": "block", "field": "HOST", "value": "**.example.com", "wire": [263, "**.example.com"]}
+      ],
+      "checks": [
+        {"scopes": ["URL"], "field": "HOST", "target": "example.com", "expect": {"v2": "block"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "a.b.example.com", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "badexample.com", "expect": {"v1": "allow", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "host-numeric-looking-pattern-is-label-wise",
+      "backends": ["inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "URL", "side": "block", "field": "HOST", "value": "10.*", "wire": [263, "10.*"]}
+      ],
+      "checks": [
+        {"scopes": ["URL"], "field": "HOST", "target": "10.example", "expect": {"v1": "block", "v2": "block"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "10.0.0.1mple.test", "expect": {"v1": "block", "v2": "allow"}}
+      ]
+    },
+    {
+      "id": "host-exact-is-normalized",
+      "backends": ["inprocess"],
+      "cwd": "/",
+      "rules": [
+        {"scope": "URL", "side": "allow", "field": "HOST", "value": "Api.Example.com.", "wire": [7, "Api.Example.com."]}
+      ],
+      "checks": [
+        {"scopes": ["URL"], "field": "HOST", "target": "api.example.com", "expect": {"v2": "allow"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "API.EXAMPLE.COM", "expect": {"v2": "allow"}},
+        {"scopes": ["URL"], "field": "HOST", "target": "api.example.com.evil", "expect": {"v2": "block"}}
+      ]
+    }
+  ],
+  "invalid": [
+    {"id": "v2-double-star-must-be-a-whole-segment", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "READ", "side": "block", "field": "PATH", "value": "/data/**.txt", "wire": [257, "/data/**.txt"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "v2-relative-path-is-rejected", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "EXECVE", "side": "block", "field": "PATH", "value": "ls", "wire": [1, "ls"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "v2-relative-directory-is-rejected", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "READ", "side": "block", "field": "PATH", "value": "data/", "wire": [2, "data/"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "basename-cannot-contain-a-slash", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "READ", "side": "block", "field": "BASENAME", "value": "a/b", "wire": [8, "a/b"]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "basename-cannot-be-a-dot-entry", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "READ", "side": "block", "field": "BASENAME", "value": "..", "wire": [8, ".."]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "basename-double-star", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "READ", "side": "block", "field": "BASENAME", "value": "**", "wire": [264, "**"]}],
+      "install": {"v2": "error"}},
+    {"id": "v2-ip-partial-octet-wildcard", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "CONNECT", "side": "block", "field": "IP", "value": "10.*.0.1", "wire": [260, "10.*.0.1"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "v2-ip-not-an-address", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "CONNECT", "side": "block", "field": "IP", "value": "999.0.0.1", "wire": [4, "999.0.0.1"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "v2-ip-prefix-too-long", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "CONNECT", "side": "block", "field": "IP", "value": "10.0.0.0/33", "wire": [4, "10.0.0.0/33"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "v2-ipv6-textual-wildcard", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "CONNECT", "side": "block", "field": "IP", "value": "fe80:*", "wire": [260, "fe80:*"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "v2-host-empty-label", "backends": ["inprocess"], "rules": [
+      {"scope": "URL", "side": "block", "field": "HOST", "value": "a..example.com", "wire": [7, "a..example.com"]}],
+      "install": {"v2": "error"}},
+    {"id": "v2-protocol-must-be-a-number", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "SOCKET", "side": "block", "field": "PROTOCOL", "value": "1*", "wire": [261, "1*"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "mode-any-on-allow-is-rejected", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "WRITE", "side": "allow", "field": "PATH", "value": "/data/", "mode_any": 63, "wire": [2, "/data/", {"mode_any": 63}]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "mode-any-must-be-a-nonzero-permission-mask", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/data/", "mode_any": 4096, "wire": [2, "/data/", {"mode_any": 4096}]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "mode-any-zero-is-rejected", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/data/", "mode_any": 0, "wire": [2, "/data/", {"mode_any": 0}]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "mode-any-only-qualifies-path-rules", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "CONNECT", "side": "block", "field": "IP", "value": "10.0.0.1", "mode_any": 2, "wire": [4, "10.0.0.1", {"mode_any": 2}]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "unknown-qualifier-is-rejected", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "WRITE", "side": "block", "field": "PATH", "value": "/data/", "wire": [2, "/data/", {"mode_all": 2}]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "toctou-supports-block-only", "backends": ["ebpf"], "rules": [
+      {"scope": "TOCTOU", "side": "allow", "field": "PATH", "value": "/data/", "wire": [2, "/data/"]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "toctou-takes-path-rules-only", "backends": ["ebpf"], "rules": [
+      {"scope": "TOCTOU", "side": "block", "field": "IP", "value": "10.0.0.1", "wire": [4, "10.0.0.1"]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "v2-protocol-must-be-canonical", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "SOCKET", "side": "block", "field": "PROTOCOL", "value": "006", "wire": [5, "006"]}],
+      "install": {"v1": "ok", "v2": "error"}},
+    {"id": "unknown-scope", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "REDA", "side": "block", "field": "PATH", "value": "/x", "wire": [1, "/x"]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "unknown-flag-bit", "backends": ["ebpf"], "rules": [
+      {"scope": "READ", "side": "block", "field": "PATH", "value": "/x", "wire": [4097, "/x"]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "empty-value", "backends": ["ebpf", "inprocess"], "rules": [
+      {"scope": "READ", "side": "block", "field": "PATH", "value": "", "wire": [1, ""]}],
+      "install": {"v1": "error", "v2": "error"}},
+    {"id": "host-is-not-observable-by-the-daemon", "backends": ["ebpf"], "rules": [
+      {"scope": "NETWORK", "side": "block", "field": "HOST", "value": "example.com", "wire": [7, "example.com"]}],
+      "install": {"v1": "error", "v2": "error"}}
+  ]
+}

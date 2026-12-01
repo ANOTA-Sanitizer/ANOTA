@@ -6,6 +6,7 @@
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
 #include "pycore_pyerrors.h"      // _PyErr_Occurred()
 #include "structmember.h"         // PyMemberDef
+#include "anota_watch.h"
 
 PyObject *
 PyFunction_NewWithQualName(PyObject *code, PyObject *globals, PyObject *qualname)
@@ -321,6 +322,10 @@ func_set_code(PyFunctionObject *op, PyObject *value, void *Py_UNUSED(ignored))
 
     if (PySys_Audit("object.__setattr__", "OsO",
                     op, "__code__", value) < 0) {
+        return -1;
+    }
+    if ((_PyAnota_WatchActive & _PyAnota_WATCH_MX) &&
+        _PyAnota_WatchCheckFuncCode((PyObject *)op) < 0) {
         return -1;
     }
 

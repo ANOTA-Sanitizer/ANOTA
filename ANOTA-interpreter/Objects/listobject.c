@@ -1,6 +1,7 @@
 /* List object implementation */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
 #include "pycore_interp.h"        // PyInterpreterState.list
 #include "pycore_object.h"        // _PyObject_GC_TRACK()
@@ -166,6 +167,7 @@ PyList_New(Py_ssize_t size)
         state->numfree--;
         op = state->free_list[state->numfree];
         _Py_NewReference((PyObject *)op);
+        _PyAnotaLabel_NewLifetime((PyObject *)op);
     }
     else {
         op = PyObject_GC_New(PyListObject, &PyList_Type);
@@ -236,6 +238,7 @@ static PyObject *indexerr = NULL;
 PyObject *
 PyList_GetItem(PyObject *op, Py_ssize_t i)
 {
+    if (PyList_Check(op) && _PyAnota_CheckIndex(op, i, 0) < 0) { return NULL; }
     if (!PyList_Check(op)) {
         PyErr_BadInternalCall();
         return NULL;
@@ -257,6 +260,7 @@ int
 PyList_SetItem(PyObject *op, Py_ssize_t i,
                PyObject *newitem)
 {
+    if (PyList_Check(op) && _PyAnota_CheckIndex(op, i, 1) < 0) { Py_XDECREF(newitem); return -1; }
     PyObject **p;
     if (!PyList_Check(op)) {
         Py_XDECREF(newitem);
@@ -278,6 +282,10 @@ static int
 ins1(PyListObject *self, Py_ssize_t where, PyObject *v)
 {
     Py_ssize_t i, n = Py_SIZE(self);
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        Py_ssize_t at = where < 0 ? (where + n < 0 ? 0 : where + n) : (where > n ? n : where);
+        if (_PyAnota_CheckPositions((PyObject *)self, at, n + 1, 1) < 0) return -1;
+    }
     PyObject **items;
     if (v == NULL) {
         PyErr_BadInternalCall();
@@ -316,6 +324,7 @@ PyList_Insert(PyObject *op, Py_ssize_t where, PyObject *newitem)
 static int
 app1(PyListObject *self, PyObject *v)
 {
+    if (_PyAnota_CheckIndex((PyObject *)self, PyList_GET_SIZE(self), 1) < 0) return -1;
     Py_ssize_t n = PyList_GET_SIZE(self);
 
     assert (v != NULL);
@@ -362,6 +371,7 @@ list_dealloc(PyListObject *op)
     assert(state->numfree != -1);
 #endif
     if (state->numfree < PyList_MAXFREELIST && PyList_CheckExact(op)) {
+        _PyAnotaLabel_Retire(op);
         state->free_list[state->numfree++] = op;
     }
     else {
@@ -373,6 +383,7 @@ list_dealloc(PyListObject *op)
 static PyObject *
 list_repr(PyListObject *v)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)v, 0) < 0) return NULL;
     Py_ssize_t i;
     PyObject *s;
     _PyUnicodeWriter writer;
@@ -402,6 +413,8 @@ list_repr(PyListObject *v)
                 goto error;
         }
 
+        if (_PyAnota_CheckIterItem((PyObject *)v, i, v->ob_item[i]) < 0)
+            goto error;
         s = PyObject_Repr(v->ob_item[i]);
         if (s == NULL)
             goto error;
@@ -435,12 +448,14 @@ list_length(PyListObject *a)
 static int
 list_contains(PyListObject *a, PyObject *el)
 {
+    if (_PyAnota_CheckReadObject(NULL, (PyObject *)a) < 0) return -1;
     PyObject *item;
     Py_ssize_t i;
     int cmp;
 
     for (i = 0, cmp = 0 ; cmp == 0 && i < Py_SIZE(a); ++i) {
         item = PyList_GET_ITEM(a, i);
+        if (_PyAnota_CheckIterItem((PyObject *)a, i, item) < 0) return -1;
         Py_INCREF(item);
         cmp = PyObject_RichCompareBool(item, el, Py_EQ);
         Py_DECREF(item);
@@ -451,6 +466,7 @@ list_contains(PyListObject *a, PyObject *el)
 static PyObject *
 list_item(PyListObject *a, Py_ssize_t i)
 {
+    if (_PyAnota_CheckIndex((PyObject *)a, i, 0) < 0) { return NULL; }
     if (!valid_index(i, Py_SIZE(a))) {
         if (indexerr == NULL) {
             indexerr = PyUnicode_FromString(
@@ -462,12 +478,13 @@ list_item(PyListObject *a, Py_ssize_t i)
         return NULL;
     }
     Py_INCREF(a->ob_item[i]);
-    return a->ob_item[i];
+    return _PyAnota_ReadResult(a->ob_item[i]);
 }
 
 static PyObject *
 list_slice(PyListObject *a, Py_ssize_t ilow, Py_ssize_t ihigh)
 {
+    if (_PyAnota_CheckPositions((PyObject *)a, ilow, ihigh, 0) < 0) return NULL;
     PyListObject *np;
     PyObject **src, **dest;
     Py_ssize_t i, len;
@@ -515,6 +532,10 @@ PyList_GetSlice(PyObject *a, Py_ssize_t ilow, Py_ssize_t ihigh)
 static PyObject *
 list_concat(PyListObject *a, PyObject *bb)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)a, 0) < 0 ||
+        (PyList_Check(bb) && _PyAnota_CheckAllMembers(bb, 0) < 0)) {
+        return NULL;
+    }
     Py_ssize_t size;
     Py_ssize_t i;
     PyObject **src, **dest;
@@ -557,6 +578,9 @@ list_concat(PyListObject *a, PyObject *bb)
 static PyObject *
 list_repeat(PyListObject *a, Py_ssize_t n)
 {
+    if (n > 0 && _PyAnota_CheckAllMembers((PyObject *)a, 0) < 0) {
+        return NULL;
+    }
     Py_ssize_t i, j;
     Py_ssize_t size;
     PyListObject *np;
@@ -619,6 +643,20 @@ _list_clear(PyListObject *a)
     return 0;
 }
 
+static int
+anota_check_ass_slice(PyListObject *a, Py_ssize_t lo, Py_ssize_t hi,
+                      PyObject *src, Py_ssize_t n)
+{
+    if (src != NULL && _PyAnota_CheckAllMembers(src, 0) < 0) return -1;
+    if (n == hi - lo) {
+        return hi > lo
+               ? _PyAnota_CheckPositions((PyObject *)a, lo, hi, 1)
+               : _PyAnota_CheckWriteObject(NULL, (PyObject *)a);
+    }
+    return _PyAnota_CheckPositions((PyObject *)a, lo,
+                                   Py_SIZE(a) + (n > hi - lo ? n - (hi - lo) : 0), 1);
+}
+
 /* a[ilow:ihigh] = v if v != NULL.
  * del a[ilow:ihigh] if v == NULL.
  *
@@ -677,6 +715,10 @@ list_ass_slice(PyListObject *a, Py_ssize_t ilow, Py_ssize_t ihigh, PyObject *v)
     norig = ihigh - ilow;
     assert(norig >= 0);
     d = n - norig;
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+        anota_check_ass_slice(a, ilow, ihigh, NULL, n) < 0) {
+        goto Error;
+    }
     if (Py_SIZE(a) + d == 0) {
         Py_XDECREF(v_as_SF);
         return _list_clear(a);
@@ -744,6 +786,23 @@ PyList_SetSlice(PyObject *a, Py_ssize_t ilow, Py_ssize_t ihigh, PyObject *v)
 static PyObject *
 list_inplace_repeat(PyListObject *self, Py_ssize_t n)
 {
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        Py_ssize_t len = Py_SIZE(self);
+        int rc = 0;
+        if (len > 0 && n < 1) {
+            rc = _PyAnota_CheckAllMembers((PyObject *)self, 1);
+        }
+        else if (len > 0 && n > 1) {
+            rc = _PyAnota_CheckAllMembers((PyObject *)self, 0);
+            if (rc == 0)
+            rc = _PyAnota_CheckPositions((PyObject *)self, len,
+                     len > PY_SSIZE_T_MAX / n ? PY_SSIZE_T_MAX : len * n, 1);
+        }
+        else {
+            rc = _PyAnota_CheckWriteObject(NULL, (PyObject *)self);
+        }
+        if (rc < 0) return NULL;
+    }
     PyObject **items;
     Py_ssize_t size, i, j, p;
 
@@ -783,6 +842,7 @@ list_inplace_repeat(PyListObject *self, Py_ssize_t n)
 static int
 list_ass_item(PyListObject *a, Py_ssize_t i, PyObject *v)
 {
+    if (_PyAnota_CheckPositions((PyObject *)a, i, v == NULL ? Py_SIZE(a) : -1, 1) < 0) {  return -1; }
     if (!valid_index(i, Py_SIZE(a))) {
         PyErr_SetString(PyExc_IndexError,
                         "list assignment index out of range");
@@ -824,6 +884,7 @@ static PyObject *
 list_clear_impl(PyListObject *self)
 /*[clinic end generated code: output=67a1896c01f74362 input=ca3c1646856742f6]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 1) < 0) return NULL;
     _list_clear(self);
     Py_RETURN_NONE;
 }
@@ -872,6 +933,7 @@ static PyObject *
 list_extend(PyListObject *self, PyObject *iterable)
 /*[clinic end generated code: output=630fb3bca0c8e789 input=9ec5ba3a81be3a4d]*/
 {
+    if (_PyAnota_CheckWriteObject(NULL, (PyObject *)self) < 0) return NULL;
     PyObject *it;      /* iter(v) */
     Py_ssize_t m;                  /* size of self */
     Py_ssize_t n;                  /* guess for size of iterable */
@@ -895,6 +957,10 @@ list_extend(PyListObject *self, PyObject *iterable)
             Py_RETURN_NONE;
         }
         m = Py_SIZE(self);
+        if (_PyAnota_CheckPositions((PyObject *)self, m, m + n, 1) < 0) {
+            Py_DECREF(iterable);
+            return NULL;
+        }
         /* It should not be possible to allocate a list large enough to cause
         an overflow on any relevant platform */
         assert(m < PY_SSIZE_T_MAX - n);
@@ -967,6 +1033,13 @@ list_extend(PyListObject *self, PyObject *iterable)
             }
             break;
         }
+        if (_PyAnota_CheckIndex((PyObject *)self, Py_SIZE(self), 1) < 0 ||
+            (_PyAnota_WATCH_ON(_PyAnota_WATCH_OBJR) &&
+             !_PyAnota_IterChecksItems(it) &&
+             _PyAnota_WatchCheckObject(item, _PyAnota_WATCH_R) < 0)) {
+            Py_DECREF(item);
+            goto error;
+        }
         if (Py_SIZE(self) < self->allocated) {
             /* steals ref */
             PyList_SET_ITEM(self, Py_SIZE(self), item);
@@ -1028,6 +1101,11 @@ static PyObject *
 list_pop_impl(PyListObject *self, Py_ssize_t index)
 /*[clinic end generated code: output=6bd69dcb3f17eca8 input=b83675976f329e6f]*/
 {
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) && Py_SIZE(self) > 0) {
+        Py_ssize_t at = index < 0 ? index + Py_SIZE(self) : index;
+        if (_PyAnota_CheckIndex((PyObject *)self, at, 0) < 0 ||
+            _PyAnota_CheckPositions((PyObject *)self, at, Py_SIZE(self), 1) < 0) return NULL;
+    }
     PyObject *v;
     int status;
 
@@ -1046,7 +1124,7 @@ list_pop_impl(PyListObject *self, Py_ssize_t index)
     if (index == Py_SIZE(self) - 1) {
         status = list_resize(self, Py_SIZE(self) - 1);
         if (status >= 0)
-            return v; /* and v now owns the reference the list had */
+            return _PyAnota_ReadResult(v); /* and v now owns the reference the list had */
         else
             return NULL;
     }
@@ -1056,7 +1134,7 @@ list_pop_impl(PyListObject *self, Py_ssize_t index)
         Py_DECREF(v);
         return NULL;
     }
-    return v;
+    return _PyAnota_ReadResult(v);
 }
 
 /* Reverse a slice of a list in place, from lo up to (exclusive) hi. */
@@ -2221,6 +2299,7 @@ static PyObject *
 list_sort_impl(PyListObject *self, PyObject *keyfunc, int reverse)
 /*[clinic end generated code: output=57b9f9c5e23fbe42 input=cb56cd179a713060]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 1) < 0) return NULL;
     MergeState ms;
     Py_ssize_t nremaining;
     Py_ssize_t minrun;
@@ -2503,6 +2582,7 @@ static PyObject *
 list_reverse_impl(PyListObject *self)
 /*[clinic end generated code: output=482544fc451abea9 input=eefd4c3ae1bc9887]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 1) < 0) return NULL;
     if (Py_SIZE(self) > 1)
         reverse_slice(self->ob_item, self->ob_item + Py_SIZE(self));
     Py_RETURN_NONE;
@@ -2511,6 +2591,7 @@ list_reverse_impl(PyListObject *self)
 int
 PyList_Reverse(PyObject *v)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)v, 1) < 0) return -1;
     PyListObject *self = (PyListObject *)v;
 
     if (v == NULL || !PyList_Check(v)) {
@@ -2525,6 +2606,7 @@ PyList_Reverse(PyObject *v)
 PyObject *
 PyList_AsTuple(PyObject *v)
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)v, 0) < 0) return NULL;
     if (v == NULL || !PyList_Check(v)) {
         PyErr_BadInternalCall();
         return NULL;
@@ -2563,6 +2645,7 @@ list_index_impl(PyListObject *self, PyObject *value, Py_ssize_t start,
             stop = 0;
     }
     for (i = start; i < stop && i < Py_SIZE(self); i++) {
+        if (_PyAnota_CheckIterItem((PyObject *)self, i, self->ob_item[i]) < 0) return NULL;
         PyObject *obj = self->ob_item[i];
         Py_INCREF(obj);
         int cmp = PyObject_RichCompareBool(obj, value, Py_EQ);
@@ -2589,11 +2672,13 @@ static PyObject *
 list_count(PyListObject *self, PyObject *value)
 /*[clinic end generated code: output=b1f5d284205ae714 input=3bdc3a5e6f749565]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 0) < 0) return NULL;
     Py_ssize_t count = 0;
     Py_ssize_t i;
 
     for (i = 0; i < Py_SIZE(self); i++) {
         PyObject *obj = self->ob_item[i];
+        if (_PyAnota_CheckIterItem((PyObject *)self, i, obj) < 0) return NULL;
         if (obj == value) {
            count++;
            continue;
@@ -2624,10 +2709,12 @@ static PyObject *
 list_remove(PyListObject *self, PyObject *value)
 /*[clinic end generated code: output=f087e1951a5e30d1 input=2dc2ba5bb2fb1f82]*/
 {
+    if (_PyAnota_CheckReadObject(NULL, (PyObject *)self) < 0) return NULL;
     Py_ssize_t i;
 
     for (i = 0; i < Py_SIZE(self); i++) {
         PyObject *obj = self->ob_item[i];
+        if (_PyAnota_CheckIterItem((PyObject *)self, i, obj) < 0) return NULL;
         Py_INCREF(obj);
         int cmp = PyObject_RichCompareBool(obj, value, Py_EQ);
         Py_DECREF(obj);
@@ -2657,6 +2744,10 @@ list_traverse(PyListObject *o, visitproc visit, void *arg)
 static PyObject *
 list_richcompare(PyObject *v, PyObject *w, int op)
 {
+    if (PyList_Check(v) && PyList_Check(w) &&
+        (_PyAnota_CheckReadObject(NULL, v) < 0 || _PyAnota_CheckReadObject(NULL, w) < 0)) {
+        return NULL;
+    }
     PyListObject *vl, *wl;
     Py_ssize_t i;
 
@@ -2678,6 +2769,10 @@ list_richcompare(PyObject *v, PyObject *w, int op)
     for (i = 0; i < Py_SIZE(vl) && i < Py_SIZE(wl); i++) {
         PyObject *vitem = vl->ob_item[i];
         PyObject *witem = wl->ob_item[i];
+        if (_PyAnota_CheckIterItem(v, i, vitem) < 0 ||
+            _PyAnota_CheckIterItem(w, i, witem) < 0) {
+            return NULL;
+        }
         if (vitem == witem) {
             continue;
         }
@@ -2707,6 +2802,10 @@ list_richcompare(PyObject *v, PyObject *w, int op)
     }
 
     /* Compare the final item again using the proper operator */
+    if (_PyAnota_CheckIterItem(v, i, vl->ob_item[i]) < 0 ||
+        _PyAnota_CheckIterItem(w, i, wl->ob_item[i]) < 0) {
+        return NULL;
+    }
     return PyObject_RichCompare(vl->ob_item[i], wl->ob_item[i], op);
 }
 
@@ -2726,6 +2825,7 @@ static int
 list___init___impl(PyListObject *self, PyObject *iterable)
 /*[clinic end generated code: output=0f3c21379d01de48 input=b3f3fe7206af8f6b]*/
 {
+    if (_PyAnota_CheckAllMembers((PyObject *)self, 1) < 0) return -1;
     /* Verify list invariants established by PyType_GenericAlloc() */
     assert(0 <= Py_SIZE(self));
     assert(Py_SIZE(self) <= self->allocated || self->allocated == -1);
@@ -2847,6 +2947,9 @@ list_subscript(PyListObject* self, PyObject* item)
         }
         slicelength = PySlice_AdjustIndices(Py_SIZE(self), &start, &stop,
                                             step);
+        if (_PyAnota_CheckSlice((PyObject *)self, start, step, slicelength, 0) < 0) {
+            return NULL;
+        }
 
         if (slicelength <= 0) {
             return PyList_New(0);
@@ -2921,6 +3024,9 @@ list_ass_subscript(PyListObject* self, PyObject* item, PyObject* value)
                 stop = start + 1;
                 start = stop + step*(slicelength - 1) - 1;
                 step = -step;
+            }
+            if (_PyAnota_CheckPositions((PyObject *)self, start, Py_SIZE(self), 1) < 0) {
+                return -1;
             }
 
             garbage = (PyObject**)
@@ -3000,6 +3106,10 @@ list_ass_subscript(PyListObject* self, PyObject* item, PyObject* value)
                 return -1;
             }
 
+            if (_PyAnota_CheckSlice((PyObject *)self, start, step, slicelength, 1) < 0) {
+                Py_DECREF(seq);
+                return -1;
+            }
             if (!slicelength) {
                 Py_DECREF(seq);
                 return 0;
@@ -3201,8 +3311,12 @@ listiter_next(listiterobject *it)
 
     if (it->it_index < PyList_GET_SIZE(seq)) {
         item = PyList_GET_ITEM(seq, it->it_index);
-        ++it->it_index;
         Py_INCREF(item);
+        if (_PyAnota_CheckIterItem((PyObject *)seq, it->it_index, item) < 0) {
+            Py_DECREF(item);
+            return NULL;
+        }
+        ++it->it_index;
         return item;
     }
 
@@ -3355,8 +3469,12 @@ listreviter_next(listreviterobject *it)
     index = it->it_index;
     if (index>=0 && index < PyList_GET_SIZE(seq)) {
         item = PyList_GET_ITEM(seq, index);
-        it->it_index--;
         Py_INCREF(item);
+        if (_PyAnota_CheckIterItem((PyObject *)seq, index, item) < 0) {
+            Py_DECREF(item);
+            return NULL;
+        }
+        it->it_index--;
         return item;
     }
     it->it_index = -1;

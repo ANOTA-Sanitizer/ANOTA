@@ -40,6 +40,8 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 #define PY_SSIZE_T_CLEAN
 #include "Python.h"
+#include "anota_taint.h"
+#include "pycore_anota_label.h"
 #include "pycore_abstract.h"      // _PyIndex_Check()
 #include "pycore_atomic_funcs.h"  // _Py_atomic_size_get()
 #include "pycore_bytes_methods.h" // _Py_bytes_lower()
@@ -247,10 +249,20 @@ static inline PyObject* unicode_get_empty(void)
 }
 
 
+static PyObject *unicode_alloc_empty(void);
+
 // Return a strong reference to the empty string singleton.
 static inline PyObject* unicode_new_empty(void)
 {
-    PyObject *empty = unicode_get_empty();
+    PyObject *empty;
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+    empty = unicode_alloc_empty();
+    if (empty != NULL) {
+        return empty;
+    }
+    PyErr_Clear();
+#endif
+    empty = unicode_get_empty();
     Py_INCREF(empty);
     return empty;
 }
@@ -663,14 +675,20 @@ unicode_result_ready(PyObject *unicode)
 
     length = PyUnicode_GET_LENGTH(unicode);
     if (length == 0) {
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+        Py_DECREF(unicode);
+        return unicode_new_empty();
+#else
         PyObject *empty = unicode_get_empty();
         if (unicode != empty) {
             Py_DECREF(unicode);
             Py_INCREF(empty);
         }
         return empty;
+#endif
     }
 
+#ifndef ANOTA_NO_CHAR_CACHE
     if (length == 1) {
         int kind = PyUnicode_KIND(unicode);
         if (kind == PyUnicode_1BYTE_KIND) {
@@ -696,6 +714,7 @@ unicode_result_ready(PyObject *unicode)
             assert(PyUnicode_READ_CHAR(unicode, 0) >= 256);
         }
     }
+#endif
 
     assert(_PyUnicode_CheckConsistency(unicode, 1));
     return unicode;
@@ -933,6 +952,9 @@ ensure_unicode(PyObject *obj)
 /* Compilation of templated routines */
 
 #define STRINGLIB_GET_EMPTY() unicode_get_empty()
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+#  define STRINGLIB_NEW_EMPTY() unicode_new_empty()
+#endif
 
 #include "stringlib/asciilib.h"
 #include "stringlib/fastsearch.h"
@@ -983,6 +1005,7 @@ _Py_COMP_DIAG_IGNORE_DEPR_DECLS
 _Py_COMP_DIAG_POP
 
 #undef STRINGLIB_GET_EMPTY
+#undef STRINGLIB_NEW_EMPTY
 
 /* --- Unicode Object ----------------------------------------------------- */
 
@@ -1064,6 +1087,11 @@ resize_compact(PyObject *unicode, Py_ssize_t length)
     }
     new_size = (struct_size + (length + 1) * char_size);
 
+    _PyAnotaLabelToken label_token;
+    if (_PyAnotaLabel_PrepareMove(unicode, &label_token) < 0) {
+        return NULL;
+    }
+
     if (_PyUnicode_HAS_UTF8_MEMORY(unicode)) {
         PyObject_Free(_PyUnicode_UTF8(unicode));
         _PyUnicode_UTF8(unicode) = NULL;
@@ -1082,6 +1110,7 @@ resize_compact(PyObject *unicode, Py_ssize_t length)
         PyErr_NoMemory();
         return NULL;
     }
+    _PyAnotaLabel_CommitMove(unicode, new_unicode, &label_token);
     unicode = new_unicode;
     _Py_NewReference(unicode);
 
@@ -1380,23 +1409,45 @@ _PyUnicode_Dump(PyObject *op)
 }
 #endif
 
-static int
-unicode_create_empty_string_singleton(struct _Py_unicode_state *state)
+static PyObject *
+unicode_alloc_empty(void)
 {
     // Use size=1 rather than size=0, so PyUnicode_New(0, maxchar) can be
     // optimized to always use state->empty_string without having to check if
     // it is NULL or not.
     PyObject *empty = PyUnicode_New(1, 0);
     if (empty == NULL) {
-        return -1;
+        return NULL;
     }
     PyUnicode_1BYTE_DATA(empty)[0] = 0;
     _PyUnicode_LENGTH(empty) = 0;
     assert(_PyUnicode_CheckConsistency(empty, 1));
+    return empty;
+}
 
+static int
+unicode_create_empty_string_singleton(struct _Py_unicode_state *state)
+{
+    PyObject *empty = unicode_alloc_empty();
+    if (empty == NULL) {
+        return -1;
+    }
     assert(state->empty_string == NULL);
     state->empty_string = empty;
     return 0;
+}
+
+PyObject *
+_PyUnicode_AnotaNewEmpty(void)
+{
+    return unicode_alloc_empty();
+}
+
+int
+_PyUnicode_AnotaIsEmptySingleton(PyObject *op)
+{
+    struct _Py_unicode_state *state = get_unicode_state();
+    return op == state->empty_string;
 }
 
 
@@ -2146,6 +2197,7 @@ unicode_write_cstr(PyObject *unicode, Py_ssize_t index,
 static PyObject*
 get_latin1_char(Py_UCS1 ch)
 {
+#ifndef ANOTA_NO_CHAR_CACHE
     struct _Py_unicode_state *state = get_unicode_state();
 
     PyObject *unicode = state->latin1[ch];
@@ -2153,6 +2205,9 @@ get_latin1_char(Py_UCS1 ch)
         Py_INCREF(unicode);
         return unicode;
     }
+#else
+    PyObject *unicode;
+#endif
 
     unicode = PyUnicode_New(1, ch);
     if (!unicode) {
@@ -2162,8 +2217,10 @@ get_latin1_char(Py_UCS1 ch)
     PyUnicode_1BYTE_DATA(unicode)[0] = ch;
     assert(_PyUnicode_CheckConsistency(unicode, 1));
 
+#ifndef ANOTA_NO_CHAR_CACHE
     Py_INCREF(unicode);
     state->latin1[ch] = unicode;
+#endif
     return unicode;
 }
 
@@ -2300,13 +2357,21 @@ PyUnicode_FromWideChar(const wchar_t *u, Py_ssize_t size)
 PyObject *
 PyUnicode_FromStringAndSize(const char *u, Py_ssize_t size)
 {
+    PyObject *result;
+
     if (size < 0) {
         PyErr_SetString(PyExc_SystemError,
                         "Negative size passed to PyUnicode_FromStringAndSize");
         return NULL;
     }
     if (u != NULL) {
-        return PyUnicode_DecodeUTF8Stateful(u, size, NULL, NULL);
+        result = PyUnicode_DecodeUTF8Stateful(u, size, NULL, NULL);
+        if (result != NULL &&
+            _PyAnotaTaint_ImportBuffer(result, u, size) < 0) {
+            Py_DECREF(result);
+            return NULL;
+        }
+        return result;
     }
     else {
         if (size > 0) {
@@ -2324,11 +2389,19 @@ PyObject *
 PyUnicode_FromString(const char *u)
 {
     size_t size = strlen(u);
+    PyObject *result;
+
     if (size > PY_SSIZE_T_MAX) {
         PyErr_SetString(PyExc_OverflowError, "input too long");
         return NULL;
     }
-    return PyUnicode_DecodeUTF8Stateful(u, (Py_ssize_t)size, NULL, NULL);
+    result = PyUnicode_DecodeUTF8Stateful(u, (Py_ssize_t)size, NULL, NULL);
+    if (result != NULL &&
+        _PyAnotaTaint_ImportBuffer(result, u, (Py_ssize_t)size) < 0) {
+        Py_DECREF(result);
+        return NULL;
+    }
+    return result;
 }
 
 
@@ -4256,6 +4329,12 @@ PyUnicode_AsUTF8AndSize(PyObject *unicode, Py_ssize_t *psize)
 
     if (psize)
         *psize = PyUnicode_UTF8_LENGTH(unicode);
+    if (_PyAnotaTaint_ExportBuffer(
+            unicode,
+            (void *)PyUnicode_UTF8(unicode),
+            PyUnicode_UTF8_LENGTH(unicode)) < 0) {
+        return NULL;
+    }
     return PyUnicode_UTF8(unicode);
 }
 
@@ -10569,6 +10648,11 @@ _PyUnicode_JoinArray(PyObject *separator, PyObject *const *items, Py_ssize_t seq
         assert(res_offset == PyUnicode_GET_LENGTH(res));
     }
 
+    if (seqlen > 1) _PyAnotaTaint_PropagateRef(separator, &res);
+    for (i = 0; i < seqlen && res != NULL; i++) _PyAnotaTaint_PropagateRef(items[i], &res);
+    if (res == NULL) {
+        goto onError;
+    }
     Py_XDECREF(sep);
     assert(_PyUnicode_CheckConsistency(res, 1));
     return res;
@@ -13547,8 +13631,16 @@ PyUnicode_Partition(PyObject *str_obj, PyObject *sep_obj)
     len1 = PyUnicode_GET_LENGTH(str_obj);
     len2 = PyUnicode_GET_LENGTH(sep_obj);
     if (kind1 < kind2 || len1 < len2) {
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+        PyObject *e1 = unicode_new_empty(), *e2 = unicode_new_empty();
+        PyObject *out = PyTuple_Pack(3, str_obj, e1, e2);
+        Py_DECREF(e1);
+        Py_DECREF(e2);
+        return out;
+#else
         PyObject *empty = unicode_get_empty();  // Borrowed reference
         return PyTuple_Pack(3, str_obj, empty, empty);
+#endif
     }
     buf1 = PyUnicode_DATA(str_obj);
     buf2 = PyUnicode_DATA(sep_obj);
@@ -13599,8 +13691,16 @@ PyUnicode_RPartition(PyObject *str_obj, PyObject *sep_obj)
     len1 = PyUnicode_GET_LENGTH(str_obj);
     len2 = PyUnicode_GET_LENGTH(sep_obj);
     if (kind1 < kind2 || len1 < len2) {
+#ifdef ANOTA_NO_EMPTY_SINGLETON
+        PyObject *e1 = unicode_new_empty(), *e2 = unicode_new_empty();
+        PyObject *out = PyTuple_Pack(3, e1, e2, str_obj);
+        Py_DECREF(e1);
+        Py_DECREF(e2);
+        return out;
+#else
         PyObject *empty = unicode_get_empty();  // Borrowed reference
         return PyTuple_Pack(3, empty, empty, str_obj);
+#endif
     }
     buf1 = PyUnicode_DATA(str_obj);
     buf2 = PyUnicode_DATA(sep_obj);
@@ -15883,6 +15983,17 @@ PyUnicode_InternInPlace(PyObject **p)
 #ifdef INTERNED_STRINGS
     if (PyUnicode_READY(s) == -1) {
         PyErr_Clear();
+        return;
+    }
+
+    if (_PyAnotaLabel_Get(s) != 0) {
+        PyObject *copy = _PyUnicode_Copy(s);
+        if (copy == NULL) {
+            PyErr_Clear();
+            return;
+        }
+        PyUnicode_InternInPlace(&copy);
+        Py_SETREF(*p, copy);
         return;
     }
 

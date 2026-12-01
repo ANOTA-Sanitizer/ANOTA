@@ -9,6 +9,7 @@
 #endif
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_moduleobject.h"  // _PyModule_GetState()
 #include "structmember.h"         // PyMemberDef
 
@@ -2754,6 +2755,8 @@ store_tuple_elements(PicklerObject *self, PyObject *t, Py_ssize_t len)
 
         if (element == NULL)
             return -1;
+        if (_PyAnota_CheckIndex(t, i, 0) < 0)
+            return -1;
         if (save(self, element, 0) < 0)
             return -1;
     }
@@ -2777,6 +2780,9 @@ save_tuple(PicklerObject *self, PyObject *obj)
     const char pop_op = POP;
     const char pop_mark_op = POP_MARK;
     const char len2opcode[] = {EMPTY_TUPLE, TUPLE1, TUPLE2, TUPLE3};
+
+    if (_PyAnota_CheckAllMembers(obj, 0) < 0)
+        return -1;
 
     if ((len = PyTuple_Size(obj)) < 0)
         return -1;
@@ -3005,6 +3011,8 @@ batch_list_exact(PicklerObject *self, PyObject *obj)
 
     if (PyList_GET_SIZE(obj) == 1) {
         item = PyList_GET_ITEM(obj, 0);
+        if (_PyAnota_CheckIndex(obj, 0, 0) < 0)
+            return -1;
         Py_INCREF(item);
         int err = save(self, item, 0);
         Py_DECREF(item);
@@ -3023,6 +3031,8 @@ batch_list_exact(PicklerObject *self, PyObject *obj)
             return -1;
         while (total < PyList_GET_SIZE(obj)) {
             item = PyList_GET_ITEM(obj, total);
+            if (_PyAnota_CheckIndex(obj, total, 0) < 0)
+                return -1;
             Py_INCREF(item);
             int err = save(self, item, 0);
             Py_DECREF(item);
@@ -3046,6 +3056,9 @@ save_list(PicklerObject *self, PyObject *obj)
     char header[3];
     Py_ssize_t len;
     int status = 0;
+
+    if (_PyAnota_CheckAllMembers(obj, 0) < 0)
+        return -1;
 
     if (self->fast && !fast_save_enter(self, obj))
         goto error;
@@ -3266,6 +3279,9 @@ batch_dict_exact(PicklerObject *self, PyObject *obj)
         PyDict_Next(obj, &ppos, &key, &value);
         Py_INCREF(key);
         Py_INCREF(value);
+        if (_PyAnota_CheckReadItem(NULL, obj, key) < 0) {
+            goto error;
+        }
         if (save(self, key, 0) < 0) {
             goto error;
         }
@@ -3287,6 +3303,9 @@ batch_dict_exact(PicklerObject *self, PyObject *obj)
         while (PyDict_Next(obj, &ppos, &key, &value)) {
             Py_INCREF(key);
             Py_INCREF(value);
+            if (_PyAnota_CheckReadItem(NULL, obj, key) < 0) {
+                goto error;
+            }
             if (save(self, key, 0) < 0) {
                 goto error;
             }
@@ -3323,6 +3342,9 @@ save_dict(PicklerObject *self, PyObject *obj)
     Py_ssize_t len;
     int status = 0;
     assert(PyDict_Check(obj));
+
+    if (_PyAnota_CheckAllMembers(obj, 0) < 0)
+        return -1;
 
     if (self->fast && !fast_save_enter(self, obj))
         goto error;

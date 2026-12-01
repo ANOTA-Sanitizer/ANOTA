@@ -1,4 +1,5 @@
 #include "Python.h"
+#include "pycore_anota_call.h"
 #include "pycore_call.h"          // _PyObject_CallNoArgTstate()
 #include "pycore_ceval.h"         // _PyEval_EvalFrame()
 #include "pycore_object.h"        // _PyObject_GC_TRACK()
@@ -333,6 +334,9 @@ _PyFunction_Vectorcall(PyObject *func, PyObject* const* stack,
                        size_t nargsf, PyObject *kwnames)
 {
     assert(PyFunction_Check(func));
+    if (_PyAnota_OnEffectiveCall(func, stack, nargsf, kwnames) < 0) {
+        return NULL;
+    }
     PyFrameConstructor *f = PyFunction_AS_FRAME_CONSTRUCTOR(func);
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
     assert(nargs >= 0);

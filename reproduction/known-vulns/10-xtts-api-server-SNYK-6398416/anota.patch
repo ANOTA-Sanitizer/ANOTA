@@ -1,0 +1,27 @@
+--- a/xtts_api_server/server.py
++++ b/xtts_api_server/server.py
+@@ -86,6 +86,24 @@
+ )
+ 
+ 
++_ANOTA_SPEAKER_DIR = os.path.join(os.path.abspath(XTTS.speaker_folder), "")
++
++class _AnotaSpeakerFolderPolicy:
++    def __init__(self, app):
++        self.app = app
++
++    async def __call__(self, scope, receive, send):
++        if scope["type"] == "http" and scope["path"].startswith("/sample/"):
++            rule = ANOTA_SYSCALL.READ.ALLOW(PATH=_ANOTA_SPEAKER_DIR)
++            await self.app(scope, receive, send)
++            CLEAR(rule)
++        else:
++            await self.app(scope, receive, send)
++
++
++app.add_middleware(_AnotaSpeakerFolderPolicy)
++
++
+ # Help funcs
+ def play_stream(stream,language):
+   if STREAM_MODE_IMPROVE:

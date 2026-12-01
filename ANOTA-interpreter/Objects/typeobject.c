@@ -1,6 +1,8 @@
 /* Type object implementation */
 
 #include "Python.h"
+#include "anota_watch.h"
+#include "pycore_anota_call.h"
 #include "pycore_call.h"
 #include "pycore_compile.h"       // _Py_Mangle()
 #include "pycore_initconfig.h"
@@ -753,14 +755,37 @@ mro_hierarchy(PyTypeObject *type, PyObject *temp)
     return res;
 }
 
+static int type_set_bases_impl(PyTypeObject *type, PyObject *new_bases,
+                               uint64_t anota_gen);
+
 static int
 type_set_bases(PyTypeObject *type, PyObject *new_bases, void *context)
+{
+    int res;
+    uint64_t anota_gen = _PyAnota_WatchGeneration;
+    _PyAnota_TypeHierarchyChanging++;
+    res = type_set_bases_impl(type, new_bases, anota_gen);
+    _PyAnota_TypeHierarchyChanging--;
+    return res;
+}
+
+static int
+type_set_bases_impl(PyTypeObject *type, PyObject *new_bases, uint64_t anota_gen)
 {
     int res = 0;
     PyObject *temp;
     PyObject *old_bases;
     PyTypeObject *new_base, *old_base;
     Py_ssize_t i;
+
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        _Py_IDENTIFIER(__bases__);
+        PyObject *name = _PyUnicode_FromId(&PyId___bases__);
+        if (name == NULL ||
+            _PyAnota_CheckWriteAttr(NULL, (PyObject *)type, name) < 0) {
+            return -1;
+        }
+    }
 
     if (!check_set_special_type_attr(type, new_bases, "__bases__"))
         return -1;
@@ -828,6 +853,14 @@ type_set_bases(PyTypeObject *type, PyObject *new_bases, void *context)
         goto bail;
     if (mro_hierarchy(type, temp) < 0)
         goto undo;
+    if (anota_gen != _PyAnota_WatchGeneration &&
+        _PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        _Py_IDENTIFIER(__bases__);
+        PyObject *name = _PyUnicode_FromId(&PyId___bases__);
+        if (name == NULL ||
+            _PyAnota_CheckWriteAttr(NULL, (PyObject *)type, name) < 0)
+            goto undo;
+    }
     Py_DECREF(temp);
 
     /* Take no action in case if type->tp_bases has been replaced
@@ -1090,6 +1123,10 @@ type_call(PyTypeObject *type, PyObject *args, PyObject *kwds)
        caller loses its exception */
     assert(!_PyErr_Occurred(tstate));
 #endif
+
+    if (_PyAnota_OnEffectiveCallDict((PyObject *)type, args, kwds) < 0) {
+        return NULL;
+    }
 
     /* Special case: type(x) should return Py_TYPE(x) */
     /* We only want type itself to accept the one-argument form (#27157) */
@@ -2326,6 +2363,11 @@ subtype_setdict(PyObject *obj, PyObject *value, void *context)
     PyObject **dictptr;
     PyTypeObject *base;
 
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS) &&
+        _PyAnota_WatchCheckDictReplace(obj) < 0) {
+        return -1;
+    }
+
     base = get_builtin_base_with_dict(Py_TYPE(obj));
     if (base != NULL) {
         descrsetfunc func;
@@ -2354,8 +2396,15 @@ subtype_setdict(PyObject *obj, PyObject *value, void *context)
                      "not a '%.200s'", Py_TYPE(value)->tp_name);
         return -1;
     }
+    PyObject *old = *dictptr;
     Py_XINCREF(value);
-    Py_XSETREF(*dictptr, value);
+    *dictptr = value;
+    if (_PyAnota_NoteDict(obj) < 0) {
+        *dictptr = old;
+        Py_XDECREF(value);
+        return -1;
+    }
+    Py_XDECREF(old);
     return 0;
 }
 
@@ -3048,7 +3097,9 @@ type_new_set_classcell(PyTypeObject *type)
         return -1;
     }
 
-    (void)PyCell_Set(cell, (PyObject *) type);
+    if (PyCell_Set(cell, (PyObject *) type) < 0) {
+        return -1;
+    }
     if (_PyDict_DelItemId(type->tp_dict, &PyId___classcell__) < 0) {
         return -1;
     }
@@ -3890,6 +3941,10 @@ type_getattro(PyTypeObject *type, PyObject *name)
     PyTypeObject *metatype = Py_TYPE(type);
     PyObject *meta_attribute, *attribute;
     descrgetfunc meta_get;
+
+    if (_PyAnota_CheckReadAttr(NULL, (PyObject *)type, name) < 0) {
+        return NULL;
+    }
     PyObject* res;
 
     if (!PyUnicode_Check(name)) {
@@ -3975,6 +4030,9 @@ static int
 type_setattro(PyTypeObject *type, PyObject *name, PyObject *value)
 {
     int res;
+    if (_PyAnota_CheckWriteAttr(NULL, (PyObject *)type, name) < 0) {
+        return -1;
+    }
     if (type->tp_flags & Py_TPFLAGS_IMMUTABLETYPE) {
         PyErr_Format(
             PyExc_TypeError,
@@ -4700,6 +4758,14 @@ object_set_class(PyObject *self, PyObject *value, void *closure)
     PyTypeObject *oldto = Py_TYPE(self);
     PyTypeObject *newto;
 
+    if (_PyAnota_WATCH_ON(_PyAnota_WATCH_OWNERS)) {
+        _Py_IDENTIFIER(__class__);
+        PyObject *name = _PyUnicode_FromId(&PyId___class__);
+        if (name == NULL || _PyAnota_CheckWriteAttr(NULL, self, name) < 0) {
+            return -1;
+        }
+    }
+
     if (value == NULL) {
         PyErr_SetString(PyExc_TypeError,
                         "can't delete __class__ attribute");
@@ -4781,6 +4847,12 @@ object_set_class(PyObject *self, PyObject *value, void *closure)
             Py_INCREF(newto);
         }
         Py_SET_TYPE(self, newto);
+        if (_PyAnota_NoteDict(self) < 0) {
+            Py_SET_TYPE(self, oldto);
+            if (newto->tp_flags & Py_TPFLAGS_HEAPTYPE)
+                Py_DECREF(newto);
+            return -1;
+        }
         if (oldto->tp_flags & Py_TPFLAGS_HEAPTYPE)
             Py_DECREF(oldto);
         return 0;
@@ -4913,11 +4985,16 @@ _PyObject_GetState(PyObject *obj, int required)
                This make unit testing easier. */
             if (dict != NULL && *dict != NULL && PyDict_GET_SIZE(*dict)) {
                 state = *dict;
+                Py_INCREF(state);
+                if (_PyAnota_NoteDict(obj) < 0) {
+                    Py_DECREF(state);
+                    return NULL;
+                }
             }
             else {
                 state = Py_None;
+                Py_INCREF(state);
             }
-            Py_INCREF(state);
         }
 
         slotnames = _PyType_GetSlotNames(Py_TYPE(obj));
@@ -7477,12 +7554,71 @@ slot_tp_hash(PyObject *self)
     return h;
 }
 
+static PyObject *slot_tp_call(PyObject *self, PyObject *args, PyObject *kwds);
+
+int
+_PyAnota_TypeHasSlotCall(PyTypeObject *tp)
+{
+    return tp->tp_call == slot_tp_call;
+}
+
+static int
+anota_layout_is_python(PyTypeObject *t)
+{
+    PyTypeObject *base = t->tp_base;
+    Py_ssize_t expected;
+    if (t == &PyBaseObject_Type) {
+        return 1;
+    }
+    if (base == NULL || !(t->tp_flags & Py_TPFLAGS_HEAPTYPE) ||
+        t->tp_dealloc != subtype_dealloc || t->tp_itemsize != 0) {
+        return 0;
+    }
+    PyObject *slots = ((PyHeapTypeObject *)t)->ht_slots;
+    expected = base->tp_basicsize +
+               (slots != NULL && PyTuple_Check(slots) ? PyTuple_GET_SIZE(slots) : 0) *
+               (Py_ssize_t)sizeof(PyObject *);
+    if (t->tp_dictoffset != 0 && base->tp_dictoffset == 0) {
+        expected += sizeof(PyObject *);
+    }
+    if (t->tp_weaklistoffset != 0 && base->tp_weaklistoffset == 0) {
+        expected += sizeof(PyObject *);
+    }
+    return t->tp_basicsize == expected;
+}
+
+int _PyAnota_TypeHierarchyChanging = 0;
+
+int
+_PyAnota_TypeIsPythonClass(PyTypeObject *tp)
+{
+    PyObject *mro = tp->tp_mro;
+    if (mro == NULL || !PyTuple_Check(mro)) {
+        return 0;
+    }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(mro); i++) {
+        if (!anota_layout_is_python((PyTypeObject *)PyTuple_GET_ITEM(mro, i))) {
+            return 0;
+        }
+    }
+    for (PyTypeObject *b = tp; b != NULL; b = b->tp_base) {
+        if (!anota_layout_is_python(b)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static PyObject *
 slot_tp_call(PyObject *self, PyObject *args, PyObject *kwds)
 {
     PyThreadState *tstate = _PyThreadState_GET();
     _Py_IDENTIFIER(__call__);
     int unbound;
+
+    if (_PyAnota_CheckExecObject(tstate, self) < 0) {
+        return NULL;
+    }
 
     PyObject *meth = lookup_method(self, &PyId___call__, &unbound);
     if (meth == NULL) {

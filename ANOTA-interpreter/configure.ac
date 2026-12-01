@@ -1274,6 +1274,19 @@ then
   AC_DEFINE(Py_TRACE_REFS, 1, [Define if you want to enable tracing references for debugging purpose])
 fi
 
+AC_MSG_CHECKING(for --with-anota-label-side-table)
+AC_ARG_WITH(anota-label-side-table,
+  AS_HELP_STRING(
+    [--without-anota-label-side-table],
+    [store ANOTA taint labels in a PyObject field (legacy, non-stock object ABI) instead of a side table (default is the side table)]),,
+  with_anota_label_side_table=yes)
+AC_MSG_RESULT($with_anota_label_side_table)
+
+if test "$with_anota_label_side_table" = "yes"
+then
+  AC_DEFINE(ANOTA_LABEL_SIDE_TABLE, 1, [Define to store ANOTA taint labels in a side table (stock PyObject layout)])
+fi
+
 # Check for --with-assertions.
 # This allows enabling assertions without Py_DEBUG.
 assertions='false'

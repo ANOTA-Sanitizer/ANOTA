@@ -2431,6 +2431,7 @@ MemoryError_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
     state->memerrors_numfree--;
     self->dict = NULL;
     _Py_NewReference((PyObject *)self);
+    _PyAnotaLabel_NewLifetime((PyObject *)self);
     _PyObject_GC_TRACK(self);
     return (PyObject *)self;
 }
@@ -2454,6 +2455,7 @@ MemoryError_dealloc(PyBaseExceptionObject *self)
         Py_TYPE(self)->tp_free((PyObject *)self);
     }
     else {
+        _PyAnotaLabel_Retire(self);
         self->dict = (PyObject *) state->memerrors_freelist;
         state->memerrors_freelist = self;
         state->memerrors_numfree++;

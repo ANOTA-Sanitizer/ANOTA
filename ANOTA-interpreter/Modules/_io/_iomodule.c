@@ -11,6 +11,7 @@
 #include "Python.h"
 #include "_iomodule.h"
 #include "anota_syscall.h"
+#include <fcntl.h>
 #include "pycore_pystate.h"       // _PyInterpreterState_GET()
 
 #ifdef HAVE_SYS_TYPES_H
@@ -239,7 +240,6 @@ _io_open_impl(PyObject *module, PyObject *file, const char *mode,
     unsigned i;
 
     int creating = 0, reading = 0, writing = 0, appending = 0, updating = 0;
-    int need_read_check = 0, need_write_check = 0;
     int text = 0, binary = 0, universal = 0;
 
     char rawmode[6], *m;
@@ -247,7 +247,6 @@ _io_open_impl(PyObject *module, PyObject *file, const char *mode,
     long isatty = 0;
 
     PyObject *raw, *modeobj = NULL, *buffer, *wrapper, *result = NULL, *path_or_fd = NULL;
-    PyObject *policy_path = NULL;
 
     _Py_IDENTIFIER(_blksize);
     _Py_IDENTIFIER(isatty);
@@ -314,21 +313,6 @@ _io_open_impl(PyObject *module, PyObject *file, const char *mode,
             goto error;
         }
 
-    }
-
-    policy_path = is_number ? NULL : path_or_fd;
-    need_read_check = reading || updating;
-    need_write_check = writing || appending || creating || updating;
-
-    if (need_read_check) {
-        if (_PyAnotaSyscall_Check("OPEN", policy_path, "READ", "PATH") < 0) {
-            goto error;
-        }
-    }
-    if (need_write_check) {
-        if (_PyAnotaSyscall_Check("OPEN", policy_path, "WRITE", "PATH") < 0) {
-            goto error;
-        }
     }
 
     m = rawmode;
@@ -579,9 +563,6 @@ static PyObject *
 _io_open_code_impl(PyObject *module, PyObject *path)
 /*[clinic end generated code: output=2fe4ecbd6f3d6844 input=f5c18e23f4b2ed9f]*/
 {
-    if (_PyAnotaSyscall_Check("OPEN_CODE", path, "READ", "PATH") < 0) {
-        return NULL;
-    }
     return PyFile_OpenCodeObject(path);
 }
 

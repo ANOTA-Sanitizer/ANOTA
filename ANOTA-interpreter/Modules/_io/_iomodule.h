@@ -48,6 +48,9 @@ extern int _PyIOBase_finalize(PyObject *self);
    Doesn't check the argument type, so be careful! */
 extern int _PyFileIO_closed(PyObject *self);
 
+extern int _PyFileIO_AnotaFd(PyObject *obj);
+extern PyObject *_PyBuffered_AnotaRaw(PyObject *obj);
+
 /* Shortcut to the core of the IncrementalNewlineDecoder.decode method */
 extern PyObject *_PyIncrementalNewlineDecoder_decode(
     PyObject *self, PyObject *input, int final);

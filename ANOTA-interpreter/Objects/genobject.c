@@ -1572,6 +1572,7 @@ async_gen_asend_dealloc(PyAsyncGenASend *o)
 #endif
     if (state->asend_numfree < _PyAsyncGen_MAXFREELIST) {
         assert(PyAsyncGenASend_CheckExact(o));
+        _PyAnotaLabel_Retire(o);
         state->asend_freelist[state->asend_numfree++] = o;
     }
     else {
@@ -1736,6 +1737,7 @@ async_gen_asend_new(PyAsyncGenObject *gen, PyObject *sendval)
         state->asend_numfree--;
         o = state->asend_freelist[state->asend_numfree];
         _Py_NewReference((PyObject *)o);
+        _PyAnotaLabel_NewLifetime((PyObject *)o);
     }
     else {
         o = PyObject_GC_New(PyAsyncGenASend, &_PyAsyncGenASend_Type);
@@ -1772,6 +1774,7 @@ async_gen_wrapped_val_dealloc(_PyAsyncGenWrappedValue *o)
 #endif
     if (state->value_numfree < _PyAsyncGen_MAXFREELIST) {
         assert(_PyAsyncGenWrappedValue_CheckExact(o));
+        _PyAnotaLabel_Retire(o);
         state->value_freelist[state->value_numfree++] = o;
     }
     else {
@@ -1848,6 +1851,7 @@ _PyAsyncGenValueWrapperNew(PyObject *val)
         o = state->value_freelist[state->value_numfree];
         assert(_PyAsyncGenWrappedValue_CheckExact(o));
         _Py_NewReference((PyObject*)o);
+        _PyAnotaLabel_NewLifetime((PyObject *)o);
     }
     else {
         o = PyObject_GC_New(_PyAsyncGenWrappedValue,

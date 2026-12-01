@@ -1,6 +1,7 @@
 /* Frame object implementation */
 
 #include "Python.h"
+#include "anota_watch.h"
 #include "pycore_ceval.h"         // _PyEval_BuiltinsFromGlobals()
 #include "pycore_moduleobject.h"  // _PyModule_GetDict()
 #include "pycore_object.h"        // _PyObject_GC_UNTRACK()
@@ -605,6 +606,7 @@ frame_dealloc(PyFrameObject *f)
 
     PyCodeObject *co = f->f_code;
     if (co->co_zombieframe == NULL) {
+        _PyAnotaLabel_Retire(f);
         co->co_zombieframe = f;
     }
     else {
@@ -614,6 +616,7 @@ frame_dealloc(PyFrameObject *f)
         assert(state->numfree != -1);
 #endif
         if (state->numfree < PyFrame_MAXFREELIST) {
+            _PyAnotaLabel_Retire(f);
             ++state->numfree;
             f->f_back = state->free_list;
             state->free_list = f;
@@ -784,6 +787,7 @@ frame_alloc(PyCodeObject *code)
     if (f != NULL) {
         code->co_zombieframe = NULL;
         _Py_NewReference((PyObject *)f);
+        _PyAnotaLabel_NewLifetime((PyObject *)f);
         assert(f->f_code == code);
         return f;
     }
@@ -817,6 +821,7 @@ frame_alloc(PyCodeObject *code)
             f = new_f;
         }
         _Py_NewReference((PyObject *)f);
+        _PyAnotaLabel_NewLifetime((PyObject *)f);
     }
 
     extras = code->co_nlocals + ncells + nfrees;
@@ -1033,6 +1038,9 @@ PyFrame_FastToLocalsWithError(PyFrameObject *f)
             return -1;
     }
     co = f->f_code;
+    if (_PyAnota_WatchActive && _PyAnota_WatchCheckLocalsRead(f) < 0) {
+        return -1;
+    }
     map = co->co_varnames;
     if (!PyTuple_Check(map)) {
         PyErr_Format(PyExc_SystemError,

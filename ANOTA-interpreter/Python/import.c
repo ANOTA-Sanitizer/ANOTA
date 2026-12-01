@@ -16,6 +16,7 @@
 #include "code.h"
 #include "importdl.h"
 #include "pydtrace.h"
+#include "anota_syscall.h"
 
 #ifdef HAVE_FCNTL_H
 #include <fcntl.h>
@@ -2123,7 +2124,36 @@ _imp_source_hash_impl(PyObject *module, long key, Py_buffer *source)
 PyDoc_STRVAR(doc_imp,
 "(Extremely) low-level import machinery bits as used by importlib and imp.");
 
+PyDoc_STRVAR(_imp_anota_import_enter__doc__,
+"_anota_import_enter($module, /)\n--\n\n"
+"Mark this thread as inside the import system; return the previous mark.");
+
+static PyObject *
+_imp_anota_import_enter(PyObject *module, PyObject *Py_UNUSED(ignored))
+{
+    return PyBool_FromLong(_PyAnotaSyscall_ImportEnter());
+}
+
+PyDoc_STRVAR(_imp_anota_import_leave__doc__,
+"_anota_import_leave($module, previous, /)\n--\n\n"
+"Restore the mark that _anota_import_enter() returned.");
+
+static PyObject *
+_imp_anota_import_leave(PyObject *module, PyObject *previous)
+{
+    int mark = PyObject_IsTrue(previous);
+    if (mark < 0) {
+        return NULL;
+    }
+    _PyAnotaSyscall_ImportLeave(mark);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef imp_methods[] = {
+    {"_anota_import_enter", _imp_anota_import_enter, METH_NOARGS,
+     _imp_anota_import_enter__doc__},
+    {"_anota_import_leave", _imp_anota_import_leave, METH_O,
+     _imp_anota_import_leave__doc__},
     _IMP_EXTENSION_SUFFIXES_METHODDEF
     _IMP_LOCK_HELD_METHODDEF
     _IMP_ACQUIRE_LOCK_METHODDEF
